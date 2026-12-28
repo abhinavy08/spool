@@ -1,0 +1,683 @@
+//! The engine against a fake window system that records what it was told to do.
+
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
+
+use spool_core::{
+    AppId, Command, Config, Display, DisplayId, Engine, Event, FocusedWindow, Platform, Point,
+    Rect, Scope, WindowId, WindowInfo, WindowMove,
+};
+
+const SCREEN: Rect = Rect::new(0.0, 0.0, 1000.0, 800.0);
+
+#[derive(Default)]
+struct Fake {
+    displays: Vec<Display>,
+    /// Window id -> (app, frame). Frames update when the engine moves windows.
+    windows: HashMap<u64, (u64, Rect)>,
+    focused: Option<u64>,
+    mouse_down: bool,
+    focus_calls: Vec<u64>,
+    moves: Vec<WindowMove>,
+    /// Windows asked to close.
+    closed: Vec<u64>,
+}
+
+impl Fake {
+    fn new() -> Self {
+        Fake {
+            displays: vec![Display {
+                id: DisplayId(1),
+                frame: SCREEN,
+                area: SCREEN,
+            }],
+            ..Fake::default()
+        }
+    }
+
+    fn open(&mut self, id: u64, x: f64, width: f64) {
+        self.windows
+            .insert(id, (id, Rect::new(x, 0.0, width, 800.0)));
+    }
+
+    fn frame(&self, id: u64) -> Rect {
+        self.windows[&id].1
+    }
+
+    fn on_screen(&self, id: u64) -> bool {
+        let f = self.frame(id);
+        f.x >= SCREEN.x && f.max_x() <= SCREEN.max_x()
+    }
+}
+
+impl Platform for Fake {
+    fn displays(&mut self) -> Vec<Display> {
+        self.displays.clone()
+    }
+
+    fn windows(&mut self, scope: Scope) -> Vec<WindowInfo> {
+        let mut out: Vec<WindowInfo> = self
+            .windows
+            .iter()
+            .filter(|(_, (app, _))| scope == Scope::All || scope == Scope::App(AppId(*app)))
+            .map(|(&id, &(app, frame))| WindowInfo {
+                id: WindowId(id),
+                app: AppId(app),
+                app_name: format!("app{app}"),
+                app_label: format!("App {app}"),
+                frame,
+            })
+            .collect();
+        out.sort_by_key(|w| w.id);
+        out
+    }
+
+    fn focused_window(&mut self) -> Option<FocusedWindow> {
+        let id = self.focused?;
+        self.windows.get(&id).map(|&(app, _)| FocusedWindow {
+            window: WindowId(id),
+            app: AppId(app),
+        })
+    }
+
+    fn frame(&mut self, window: WindowId) -> Option<Rect> {
+        self.windows.get(&window.0).map(|w| w.1)
+    }
+
+    fn set_frames(&mut self, moves: &[WindowMove]) {
+        for m in moves {
+            if let Some(w) = self.windows.get_mut(&m.window.0) {
+                w.1 = m.frame;
+            }
+        }
+        self.moves.extend_from_slice(moves);
+    }
+
+    fn focus(&mut self, window: WindowId) {
+        self.focused = Some(window.0);
+        self.focus_calls.push(window.0);
+    }
+
+    fn close(&mut self, window: WindowId) {
+        self.closed.push(window.0);
+    }
+
+    fn mouse_button_down(&mut self) -> bool {
+        self.mouse_down
+    }
+}
+
+struct World {
+    engine: Engine,
+    os: Fake,
+    now: Instant,
+}
+
+impl World {
+    /// Three half-width windows opened left to right, the first focused.
+    fn three_windows() -> World {
+        let mut os = Fake::new();
+        [1, 2, 3]
+            .iter()
+            .for_each(|&id| os.open(id, f64::from(u32::try_from(id).unwrap_or(0)) * 10.0, 495.0));
+        os.focused = Some(1);
+        let mut world = World {
+            engine: Engine::new(Config::parse("gap = 10\npadding = 0").unwrap_or_default()),
+            os,
+            now: Instant::now(),
+        };
+        world.send(Event::Started);
+        world
+    }
+
+    fn send(&mut self, event: Event) {
+        self.engine.handle(&mut self.os, event, self.now);
+        self.engine.flush(&mut self.os, self.now);
+    }
+
+    fn wait(&mut self, ms: u64) {
+        self.now += Duration::from_millis(ms);
+        if self.engine.next_wakeup().is_some_and(|t| t <= self.now) {
+            self.send(Event::Tick);
+        }
+    }
+
+    fn command(&mut self, c: Command) {
+        self.send(Event::Command(c));
+    }
+
+    fn order(&self) -> Vec<u64> {
+        self.engine
+            .strip(DisplayId(1))
+            .map(|s| s.windows().map(|w| w.0).collect())
+            .unwrap_or_default()
+    }
+}
+
+#[test]
+fn existing_windows_keep_their_order_and_fill_the_screen() {
+    let w = World::three_windows();
+    assert_eq!(w.order(), [1, 2, 3]);
+    assert_eq!(w.os.frame(1), Rect::new(0.0, 0.0, 495.0, 800.0));
+    assert_eq!(w.os.frame(2), Rect::new(505.0, 0.0, 495.0, 800.0));
+    // The third column is off screen, parked in the bottom-right corner.
+    assert_eq!(w.os.frame(3).origin(), Point::new(999.0, 799.0));
+}
+
+#[test]
+fn focusing_right_scrolls_and_focuses_the_window() {
+    let mut w = World::three_windows();
+    w.command(Command::FocusRight);
+    w.command(Command::FocusRight);
+    assert_eq!(w.os.focus_calls, [2, 3]);
+    assert!(w.os.on_screen(3));
+    assert!(w.os.on_screen(2));
+    assert!(!w.os.on_screen(1));
+    assert_eq!(w.engine.status().column, Some((3, 3)));
+}
+
+#[test]
+fn stale_focus_events_do_not_undo_keyboard_focus() {
+    let mut w = World::three_windows();
+    w.command(Command::FocusRight); // focuses 2
+    w.os.focused = Some(1); // a late event from before the key press
+    w.send(Event::FocusChanged);
+    assert_eq!(w.engine.status().column, Some((2, 3)));
+
+    // Once the grace period is over, OS focus is followed again.
+    w.now += Duration::from_secs(1);
+    w.send(Event::FocusChanged);
+    assert_eq!(w.engine.status().column, Some((1, 3)));
+}
+
+#[test]
+fn clicking_an_off_screen_window_scrolls_to_it() {
+    let mut w = World::three_windows();
+    w.os.focused = Some(3); // e.g. via the app switcher
+    w.send(Event::FocusChanged);
+    assert!(w.os.on_screen(3));
+    assert!(w.os.focus_calls.is_empty());
+}
+
+#[test]
+fn new_window_opens_next_to_the_focused_one() {
+    let mut w = World::three_windows();
+    w.os.open(9, 0.0, 300.0);
+    w.os.windows.insert(9, (1, w.os.frame(9))); // same app as the focused window
+    w.send(Event::WindowsChanged(Scope::App(AppId(1))));
+    assert_eq!(w.order(), [1, 9, 2, 3]);
+    assert!(w.os.on_screen(9));
+}
+
+#[test]
+fn closed_window_leaves_no_gap() {
+    let mut w = World::three_windows();
+    w.os.windows.remove(&2);
+    w.send(Event::WindowsChanged(Scope::App(AppId(2))));
+    assert_eq!(w.order(), [1, 3]);
+    assert_eq!(w.os.frame(3).x, 505.0);
+}
+
+#[test]
+fn ignored_apps_are_never_tiled() {
+    let mut os = Fake::new();
+    os.open(1, 0.0, 400.0);
+    os.open(2, 500.0, 400.0);
+    let config = Config::parse("ignored-apps = [\"APP2\"]").unwrap_or_default();
+    let mut engine = Engine::new(config);
+    engine.handle(&mut os, Event::Started, Instant::now());
+    assert_eq!(engine.status().windows, 1);
+}
+
+#[test]
+fn a_resize_by_the_user_becomes_the_column_width() {
+    let mut w = World::three_windows();
+    w.os.windows
+        .insert(1, (1, Rect::new(0.0, 0.0, 300.0, 800.0)));
+    w.send(Event::WindowGeometryChanged(WindowId(1)));
+    w.wait(100);
+    assert_eq!(
+        w.os.frame(2).x,
+        505.0,
+        "nothing happens until things settle"
+    );
+    w.wait(400);
+    assert_eq!(
+        w.os.frame(2).x,
+        310.0,
+        "the next column moved up against the new width"
+    );
+}
+
+#[test]
+fn a_dragged_window_snaps_back_after_release() {
+    let mut w = World::three_windows();
+    w.os.mouse_down = true;
+    w.os.windows
+        .insert(1, (1, Rect::new(200.0, 100.0, 495.0, 800.0)));
+    w.send(Event::WindowGeometryChanged(WindowId(1)));
+    w.wait(500);
+    assert_eq!(w.os.frame(1).x, 200.0, "left alone while the mouse is down");
+    w.os.mouse_down = false;
+    w.wait(500);
+    assert_eq!(w.os.frame(1), Rect::new(0.0, 0.0, 495.0, 800.0));
+}
+
+#[test]
+fn scrolling_slides_the_strip_then_snaps_focus() {
+    let mut w = World::three_windows();
+    w.send(Event::Scroll {
+        delta: -600.0,
+        at: Point::new(500.0, 400.0),
+    });
+    assert!(w.os.on_screen(3));
+    assert!(w.os.focus_calls.is_empty(), "no focus change mid-gesture");
+    w.wait(300);
+    assert_eq!(w.os.focus_calls, [3]);
+}
+
+#[test]
+fn only_windows_that_move_are_touched() {
+    let mut w = World::three_windows();
+    w.os.moves.clear();
+    w.command(Command::FocusRight); // 2 is already fully visible: nothing scrolls
+    assert!(w.os.moves.is_empty());
+}
+
+#[test]
+fn restore_brings_parked_windows_back_on_screen() {
+    let mut w = World::three_windows();
+    w.engine.restore(&mut w.os);
+    assert!([1, 2, 3].iter().all(|&id| w.os.on_screen(id)));
+}
+
+#[test]
+fn stacking_puts_two_windows_in_one_column() {
+    let mut w = World::three_windows();
+    w.command(Command::FocusRight);
+    w.command(Command::ConsumeIntoLeft);
+    assert_eq!(w.os.frame(1), Rect::new(0.0, 0.0, 495.0, 395.0));
+    assert_eq!(w.os.frame(2), Rect::new(0.0, 405.0, 495.0, 395.0));
+    assert_eq!(w.os.frame(3).x, 505.0);
+}
+
+#[test]
+fn removed_display_hands_its_windows_to_the_primary() {
+    let mut w = World::three_windows();
+    let second = Rect::new(1000.0, 0.0, 800.0, 600.0);
+    w.os.displays.push(Display {
+        id: DisplayId(2),
+        frame: second,
+        area: second,
+    });
+    w.send(Event::DisplaysChanged);
+    w.command(Command::MoveToNextDisplay);
+    assert_eq!(w.order(), [2, 3]);
+    w.os.displays.pop();
+    w.send(Event::DisplaysChanged);
+    assert_eq!(w.order(), [2, 3, 1]);
+}
+
+impl World {
+    fn with_config(config: &str) -> World {
+        let mut w = World::three_windows();
+        let base = "gap = 10\npadding = 0\n";
+        w.engine = Engine::new(Config::parse(&format!("{base}{config}")).unwrap_or_default());
+        w.os.moves.clear();
+        w.send(Event::Started);
+        w
+    }
+
+    fn width_of(&self, id: u64) -> Option<spool_core::ColumnWidth> {
+        let strip = self.engine.strip(DisplayId(1))?;
+        let (c, _) = strip.location(WindowId(id))?;
+        strip.columns().get(c).map(|c| c.width())
+    }
+}
+
+#[test]
+fn a_window_that_leaves_comes_back_to_its_place() {
+    let mut w = World::three_windows();
+    w.command(Command::FocusRight);
+    w.command(Command::CycleWidth);
+    let width = w.width_of(2);
+    // Off to another Space (or minimised), then back.
+    let saved = w.os.windows.remove(&2);
+    w.send(Event::WindowsChanged(Scope::All));
+    assert_eq!(w.order(), [1, 3]);
+    if let Some(saved) = saved {
+        w.os.windows.insert(2, saved);
+    }
+    w.send(Event::WindowsChanged(Scope::All));
+    assert_eq!(w.order(), [1, 2, 3]);
+    assert_eq!(w.width_of(2), width);
+}
+
+#[test]
+fn a_stacked_window_returns_to_its_stack() {
+    let mut w = World::three_windows();
+    w.command(Command::FocusRight);
+    w.command(Command::ConsumeIntoLeft); // 1 and 2 share a column
+    let saved = w.os.windows.remove(&2);
+    w.send(Event::WindowsChanged(Scope::All));
+    if let Some(saved) = saved {
+        w.os.windows.insert(2, saved);
+    }
+    w.send(Event::WindowsChanged(Scope::All));
+    let columns: Vec<Vec<u64>> = w
+        .engine
+        .strip(DisplayId(1))
+        .map(|s| {
+            s.columns()
+                .iter()
+                .map(|c| c.windows().iter().map(|id| id.0).collect())
+                .collect()
+        })
+        .unwrap_or_default();
+    assert_eq!(columns, [vec![1, 2], vec![3]]);
+}
+
+#[test]
+fn app_rules_set_width_and_float() {
+    let mut w = World::with_config("[apps.app9]\nwidth = 0.25\n[apps.APP8]\nfloat = true");
+    w.os.open(9, 0.0, 300.0);
+    w.os.open(8, 0.0, 300.0);
+    w.send(Event::WindowsChanged(Scope::All));
+    assert_eq!(w.width_of(9), Some(spool_core::ColumnWidth::Fraction(0.25)));
+    assert_eq!(w.width_of(8), None, "rule keys match case-insensitively");
+}
+
+#[test]
+fn new_windows_can_open_at_the_end() {
+    let mut w = World::with_config("new-window = \"end\"");
+    w.os.open(9, 0.0, 300.0);
+    w.send(Event::WindowsChanged(Scope::All));
+    assert_eq!(w.order(), [1, 2, 3, 9]);
+}
+
+#[test]
+fn existing_windows_can_be_left_alone_at_start() {
+    let mut w = World::with_config("tile-existing = false");
+    assert_eq!(w.engine.status().windows, 0);
+    assert!(w.os.moves.is_empty());
+    w.os.open(9, 0.0, 300.0);
+    w.send(Event::WindowsChanged(Scope::All));
+    assert_eq!(w.order(), [9], "only new windows are tiled");
+}
+
+#[test]
+fn number_keys_jump_to_a_column_and_previous_goes_back() {
+    let mut w = World::three_windows();
+    w.command(Command::FocusColumn(
+        spool_core::ColumnNumber::new(3).unwrap_or_else(|| unreachable!()),
+    ));
+    assert_eq!(w.engine.status().column, Some((3, 3)));
+    w.command(Command::FocusFirst);
+    w.command(Command::FocusPrevious);
+    assert_eq!(w.engine.status().column, Some((3, 3)));
+    assert_eq!(w.os.focus_calls, [3, 1, 3]);
+}
+
+#[test]
+fn pausing_restores_windows_and_resuming_tiles_again() {
+    let mut w = World::three_windows();
+    w.command(Command::TogglePause);
+    assert!(w.engine.status().paused);
+    assert!([1, 2, 3].iter().all(|&id| w.os.on_screen(id)));
+    // While paused, nothing is managed.
+    w.os.open(9, 600.0, 300.0);
+    w.os.moves.clear();
+    w.send(Event::WindowsChanged(Scope::All));
+    w.command(Command::FocusRight);
+    assert!(w.os.moves.is_empty());
+    w.command(Command::TogglePause);
+    assert!(!w.engine.status().paused);
+    assert_eq!(w.engine.status().windows, 4);
+}
+
+#[test]
+fn with_animation_windows_slide_into_place() {
+    let mut w = World::with_config("animation-ms = 100");
+    w.command(Command::FocusRight);
+    w.command(Command::FocusRight); // 3 scrolls in from the right
+    let target = 505.0;
+    let first = w.os.frame(3).x;
+    assert!(first > target, "starts where it was, not at the target");
+    w.wait(40);
+    let mid = w.os.frame(3).x;
+    assert!(mid > target && mid < first.max(1000.0), "in between: {mid}");
+    w.wait(100);
+    assert_eq!(w.os.frame(3).x, target);
+    assert_eq!(w.engine.next_wakeup(), None, "no frames left to draw");
+}
+
+#[test]
+fn scrolling_never_animates() {
+    let mut w = World::with_config("animation-ms = 100");
+    w.os.moves.clear();
+    w.send(Event::Scroll {
+        delta: -100.0,
+        at: Point::new(500.0, 400.0),
+    });
+    assert_eq!(w.os.frame(1).x, -100.0);
+}
+
+#[test]
+fn the_overview_maps_the_strip_and_what_is_on_screen() {
+    let mut w = World::three_windows();
+    let map = w
+        .engine
+        .overview()
+        .unwrap_or_else(|| unreachable!("three windows tiled"));
+    let xs: Vec<f64> = map.columns.iter().map(|c| c.span.x).collect();
+    assert_eq!(xs, [0.0, 505.0, 1010.0]);
+    assert_eq!((map.view.x, map.view.width), (0.0, 1000.0));
+    let focused: Vec<&str> = map
+        .columns
+        .iter()
+        .flat_map(|c| &c.windows)
+        .filter(|win| win.focused)
+        .map(|win| win.app_name.as_str())
+        .collect();
+    assert_eq!(focused, ["App 1"], "the readable name, not the id");
+
+    w.command(Command::FocusLast);
+    let map = w
+        .engine
+        .overview()
+        .unwrap_or_else(|| unreachable!("still tiled"));
+    assert!(map.view.x > 0.0, "the view scrolled right: {:?}", map.view);
+    assert!(map.columns[2].windows[0].focused);
+
+    w.command(Command::TogglePause);
+    assert_eq!(w.engine.overview(), None, "nothing to map while paused");
+}
+
+#[test]
+fn picking_a_window_focuses_it_and_scrolls_to_it() {
+    let mut w = World::three_windows();
+    w.send(Event::FocusWindow(WindowId(3)));
+    assert_eq!(w.engine.status().column, Some((3, 3)));
+    assert_eq!(w.os.focus_calls.last(), Some(&3));
+    assert!(w.os.on_screen(3));
+    // A window that has gone in the meantime is ignored.
+    w.send(Event::FocusWindow(WindowId(99)));
+    assert_eq!(w.engine.status().column, Some((3, 3)));
+}
+
+#[test]
+fn an_app_key_jumps_to_the_app_and_again_to_its_next_window() {
+    let mut w = World::three_windows();
+    // Window 4 belongs to app 2 too: two windows of one app.
+    w.os.windows
+        .insert(4, (2, Rect::new(40.0, 0.0, 495.0, 800.0)));
+    w.send(Event::WindowsChanged(Scope::All));
+    w.send(Event::FocusWindow(WindowId(1)));
+    let order = w.order();
+    let (first, second) = (
+        order.iter().position(|&id| id == 2).unwrap_or(usize::MAX),
+        order.iter().position(|&id| id == 4).unwrap_or(usize::MAX),
+    );
+    let (near, far) = if first < second { (2, 4) } else { (4, 2) };
+
+    w.send(Event::FocusApp("APP2".to_owned()));
+    assert_eq!(
+        w.os.focus_calls.last(),
+        Some(&near),
+        "the nearest one, any case"
+    );
+    w.send(Event::FocusApp("app2".to_owned()));
+    assert_eq!(
+        w.os.focus_calls.last(),
+        Some(&far),
+        "pressed again: the next one"
+    );
+    w.send(Event::FocusApp("app2".to_owned()));
+    assert_eq!(w.os.focus_calls.last(), Some(&near), "and round again");
+
+    assert!(w.engine.has_windows_of("app3"));
+    assert!(!w.engine.has_windows_of("nothing"));
+    let calls = w.os.focus_calls.len();
+    w.send(Event::FocusApp("nothing".to_owned()));
+    assert_eq!(
+        w.os.focus_calls.len(),
+        calls,
+        "no such app: nothing happens"
+    );
+}
+
+#[test]
+fn resize_keys_step_the_width_and_stop_at_the_edges() {
+    let mut w = World::three_windows();
+    w.command(Command::GrowWidth);
+    assert_eq!(w.os.frame(1).width, 545.0, "half width plus 5% of 1000");
+    assert_eq!(w.os.frame(2).x, 555.0, "the next column made room");
+    (0..20).for_each(|_| w.command(Command::GrowWidth));
+    assert_eq!(w.os.frame(1).width, 1000.0, "no wider than the screen");
+    (0..30).for_each(|_| w.command(Command::ShrinkWidth));
+    assert_eq!(w.os.frame(1).width, 100.0, "no narrower than a tenth");
+}
+
+/// Windows 1 and 2 stacked in the first column, 2 (the bottom one) focused.
+fn stacked() -> World {
+    let mut w = World::three_windows();
+    w.command(Command::FocusRight);
+    w.command(Command::ConsumeIntoLeft);
+    assert_eq!(w.os.frame(1).height, 395.0, "an even split to start");
+    w
+}
+
+fn assert_fills_the_column(w: &World) {
+    let (top, bottom) = (w.os.frame(1), w.os.frame(2));
+    assert_eq!(top.y, 0.0);
+    assert!(
+        (bottom.y - (top.y + top.height + 10.0)).abs() <= 1.0,
+        "{top:?} {bottom:?}"
+    );
+    assert!(
+        (bottom.y + bottom.height - 800.0).abs() <= 1.0,
+        "{bottom:?}"
+    );
+}
+
+#[test]
+fn resize_keys_step_a_stacked_windows_height() {
+    let mut w = stacked();
+    w.command(Command::GrowHeight);
+    assert!(
+        (w.os.frame(2).height - 434.5).abs() <= 1.0,
+        "{:?}",
+        w.os.frame(2)
+    );
+    assert_fills_the_column(&w);
+    (0..30).for_each(|_| w.command(Command::GrowHeight));
+    assert!(
+        (w.os.frame(1).height - 79.0).abs() <= 1.0,
+        "the other keeps a tenth"
+    );
+    assert_fills_the_column(&w);
+
+    // Not stacked: nothing to share the height with.
+    w.command(Command::FocusRight);
+    let before = w.os.frame(3);
+    w.command(Command::GrowHeight);
+    assert_eq!(w.os.frame(3), before);
+}
+
+#[test]
+fn a_mouse_resize_of_a_stacked_window_sticks() {
+    let mut w = stacked();
+    w.os.mouse_down = true;
+    w.os.windows
+        .insert(1, (1, Rect::new(0.0, 0.0, 495.0, 500.0)));
+    w.send(Event::WindowGeometryChanged(WindowId(1)));
+    w.os.mouse_down = false;
+    w.wait(500);
+    assert_eq!(w.os.frame(1).height, 500.0, "kept, not snapped back");
+    assert_fills_the_column(&w);
+}
+
+#[test]
+fn close_window_closes_what_the_os_has_focused() {
+    let mut w = World::three_windows();
+    w.command(Command::CloseWindow);
+    assert_eq!(w.os.closed, [1]);
+    // A floating window the user clicked closes, not the strip's focus.
+    w.os.windows
+        .insert(9, (9, Rect::new(100.0, 100.0, 300.0, 300.0)));
+    w.os.focused = Some(9);
+    w.command(Command::CloseWindow);
+    assert_eq!(w.os.closed, [1, 9]);
+}
+
+/// The two windows share the screen half and half, `left` on the left.
+fn assert_side_by_side(w: &World, left: u64, right: u64) {
+    assert_eq!(w.os.frame(left), Rect::new(0.0, 0.0, 495.0, 800.0), "left");
+    assert_eq!(
+        w.os.frame(right),
+        Rect::new(505.0, 0.0, 495.0, 800.0),
+        "right"
+    );
+}
+
+#[test]
+fn bring_previous_puts_the_last_window_beside_this_one() {
+    let mut w = World::three_windows();
+    w.send(Event::FocusWindow(WindowId(3)));
+    w.command(Command::BringPrevious);
+    assert_eq!(w.order(), [2, 3, 1], "window 1 moved in right after 3");
+    assert_side_by_side(&w, 3, 1);
+    assert_eq!(w.os.focus_calls.last(), Some(&1), "ready to drag from");
+}
+
+#[test]
+fn bring_app_pairs_it_with_a_full_width_window() {
+    let mut w = World::three_windows();
+    w.command(Command::ToggleFullWidth);
+    assert_eq!(w.os.frame(1).width, 1000.0);
+    w.send(Event::BringApp("app3".to_owned()));
+    assert_eq!(w.order(), [1, 3, 2]);
+    assert_side_by_side(&w, 1, 3);
+}
+
+#[test]
+fn an_app_that_has_to_open_first_lands_beside_when_its_window_appears() {
+    let mut w = World::three_windows();
+    w.command(Command::ToggleFullWidth);
+    w.send(Event::BringApp("app7".to_owned()));
+    w.os.open(7, 300.0, 600.0);
+    w.os.focused = Some(7);
+    w.send(Event::WindowsChanged(Scope::All));
+    assert_eq!(w.order(), [1, 7, 2, 3]);
+    assert_side_by_side(&w, 1, 7);
+
+    // A window that takes too long is placed as usual, leaving the screen alone.
+    w.command(Command::FocusLeft);
+    w.command(Command::ToggleFullWidth);
+    let before = w.os.frame(1).width;
+    w.send(Event::BringApp("app8".to_owned()));
+    w.now += Duration::from_secs(6);
+    w.os.open(8, 300.0, 600.0);
+    w.send(Event::WindowsChanged(Scope::All));
+    assert_eq!(w.os.frame(1).width, before, "not halved for a late window");
+}

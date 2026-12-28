@@ -1,0 +1,421 @@
+<img src="assets/icon.png" width="96" alt="Spool icon" align="right">
+
+# Spool
+
+A scrolling tiling window manager for macOS, Windows and Linux (X11), in the
+style of PaperWM, niri and Ribbon.
+
+Windows sit side by side in one endless horizontal strip per display. Opening a
+window never squeezes the others: the strip just grows. The screen is a
+viewport that scrolls along it, and focusing a window scrolls it into view.
+
+```
+        ┌──────────── screen ────────────┐
+ ┌─────┐│┌──────────┐ ┌──────────┐ ┌────┼─┐ ┌────────┐
+ │ ... │││ terminal │ │ browser  │ │ editor │ │ notes  │   ← the strip
+ └─────┘│└──────────┘ └──────────┘ └────┼─┘ └────────┘
+        └────────────────────────────────┘
+```
+
+## Install
+
+There are no prebuilt downloads yet: build it with Rust (install it from
+[rustup.rs](https://rustup.rs)). From the repository folder:
+
+```sh
+cargo install --path crates/spool   # puts `spool` in ~/.cargo/bin
+```
+
+### macOS 13+
+
+- Run `spool`. Until it has the **Accessibility** permission (System Settings →
+  Privacy & Security → Accessibility), it shows a panel explaining how to grant
+  it and waits; it starts by itself once you switch it on.
+- Started from a terminal, the permission goes to that terminal app. To give
+  Spool its own entry, build an app bundle:
+
+  ```sh
+  scripts/macos-signing-cert.sh    # once per Mac
+  scripts/bundle-macos.sh
+  cp -R dist/Spool.app /Applications/
+  open /Applications/Spool.app
+  ```
+
+  The bundle carries Spool's icon, so it looks right in Finder and the
+  Accessibility list.
+- **Keeping the permission across rebuilds.** macOS ties the Accessibility
+  permission to the app's signature. `scripts/macos-signing-cert.sh` creates a
+  self-signed "Spool Development" certificate in your login keychain, and
+  `bundle-macos.sh` signs every build with it, so each build looks like the same
+  app and the permission stays. Without it, the bundle is signed ad hoc, which
+  is different on every build: macOS shows Spool as switched on but won't let it
+  in, and you have to remove Spool from the list (−) and add it again.
+  - The certificate only signs your own builds on this Mac and isn't trusted
+    for anything else.
+  - Remove it with `security delete-identity -c "Spool Development"`.
+  - `SPOOL_SIGN_IDENTITY="Developer ID Application: …"` signs with another
+    certificate instead.
+- **Updating:** quit Spool (`ctrl+alt+shift+q`), then rerun the last three
+  commands above, replacing the old app: `rm -rf /Applications/Spool.app`
+  before the `cp`.
+- Start at login: add `Spool.app` under System Settings → General → Login Items.
+
+### Windows 10/11
+
+- rustup will offer to install the Visual Studio Build Tools; accept, they're
+  needed to build.
+- Run `spool`. No permissions are needed. The icon is built into `spool.exe`
+  (when built on Windows, which has the resource compiler).
+- It can't move windows of apps running as administrator unless Spool runs as
+  administrator too.
+- Start at login: put a shortcut to `spool.exe` in `shell:startup`.
+
+### Linux (X11)
+
+- Run `spool`. No system libraries are needed.
+- The tray icon needs a StatusNotifierItem host: KDE, Xfce, Cinnamon and MATE
+  have one; GNOME needs the "AppIndicator and KStatusNotifierItem Support"
+  extension. Without it everything still works from the keyboard.
+- It runs alongside your window manager, not instead of it: any EWMH window
+  manager works (KWin, Xfwm, Openbox, Mutter on Xorg, ...).
+- Wayland is not supported, because Wayland doesn't let a program move other
+  apps' windows. Spool detects a Wayland session and says so instead of
+  half-working. For the same model there, use
+  [niri](https://github.com/YaLTeR/niri).
+- Start at login: add `spool` to your desktop's autostart.
+
+## Usage
+
+Every window becomes a column in one long row, and the screen shows part of
+it. New windows open to the right of the focused one, and nothing gets
+squeezed. Moving focus scrolls the row. Closing a window closes the gap.
+
+**Ctrl-C** in the terminal, **`ctrl+alt+shift+q`**, or *Restore windows and
+quit* in the menu puts every window back on screen and quits.
+
+The first time it runs, Spool shows a welcome panel with the main shortcuts.
+After that:
+
+- **`ctrl+alt+/`** shows every shortcut, any time. Press it again, or **Esc**,
+  to close.
+- **The menu bar / tray icon** shows how many windows are tiled and which
+  column you're on, and has Pause, Re-arrange, Show overview, Show shortcuts, Open config,
+  Reload config and Restore-and-quit. Problems (a shortcut another app holds,
+  a config error) are listed there too, marked ⚠.
+- **The overview** (`ctrl+alt+o`) is a map of the whole strip at the bottom of
+  the screen, drawn to scale: one tile per window (stacked windows share their
+  column), the focused one in amber, and a white frame around what's on screen.
+  Each tile shows the app's name and, under it, the window's title: a
+  browser's current tab, a terminal's folder, an editor's file.
+  Click a tile to jump to that window. It stays up while you move around and
+  closes after a few seconds of nothing happening, when you press
+  `ctrl+alt+o` again, or on **Esc**.
+
+  ```
+  ┌──────────────────────────────────────────────────┐
+  │ ┌─────┐ ╔═══════════════════╗ ┌─────┐ ┌─────┐    │
+  │ │Slack│ ║ ▓Terminal▓ Safari ║ │Code │ │Mail │    │
+  │ │     │ ║ ▓        ▓ Notes  ║ │     │ │     │    │
+  │ └─────┘ ╚═══════════════════╝ └─────┘ └─────┘    │
+  └──────────────────────────────────────────────────┘
+  ```
+
+  It also flashes up for a moment when you move between columns, without
+  taking clicks. Turn that off with `show-position = false`.
+- **Problems are shown, not just logged**: a config error, a taken shortcut or
+  a refused scroll gesture appears in a panel on screen and in the menu.
+- **Pause** (`ctrl+alt+shift+p`) puts every window back where it was and stops
+  tiling until you press it again: handy for screen sharing, presenting or
+  games.
+- **Windows that close and come back** (a dialog, an app restart, a window
+  minimised and restored) return to the column and width they had.
+- **If Spool crashes**, it first moves every window back on screen. If it was
+  killed outright, run `spool restore`.
+- Only one Spool runs at a time; a second one says so and exits.
+
+### Keyboard shortcuts
+
+All of them start with **`ctrl+alt`** (`ctrl+option` on a Mac).
+
+The shortcut list (`ctrl+alt+/`) groups them the same way.
+
+**Move around**
+
+| Keys | Action |
+| --- | --- |
+| `h` / `l` or `←` / `→` | focus the column left / right |
+| `k` / `j` or `↑` / `↓` | focus the window above / below in a stacked column |
+| `a` / `e` | jump to the first / last column |
+| `1` … `9` | jump to column 1 … 9 |
+| `` ` `` | back to the previously focused window |
+| `c` | centre the focused column |
+
+**Rearrange**
+
+| Keys | Action |
+| --- | --- |
+| `shift` + `h` / `l` or `←` / `→` | move the column left / right |
+| `shift` + `k` / `j` or `↑` / `↓` | move the window up / down in its stack |
+| `[` | stack this window into the column on its left |
+| `]` | take it back out into its own column |
+| `n` | send the window to the next display |
+| `` shift+` `` | bring the previous window beside this one, half and half |
+
+**Resize**
+
+| Keys | Action |
+| --- | --- |
+| `=` / `-` | make the column wider / narrower, a step at a time |
+| `shift+=` / `shift+-` | make a stacked window taller / shorter |
+| `r` / `shift+r` | jump through the width presets (⅓ → ½ → ⅔), forwards / backwards |
+| `f` | toggle full width |
+
+**Windows**
+
+| Keys | Action |
+| --- | --- |
+| `t` | float / re-tile this window (floating windows are left alone) |
+| `w` | close the window (like its close button; the app may ask to save) |
+
+**Apps**: your own keys to jump to a particular app (see [App keys](#app-keys)).
+
+**Spool**
+
+| Keys | Action |
+| --- | --- |
+| `shift+p` | pause / resume tiling |
+| `o` | show / hide the overview of the whole strip |
+| `/` | show all shortcuts |
+| `shift+,` | reload the config file |
+| `shift+q` | quit (every window is restored) |
+
+### Mouse and trackpad
+
+- Hold `ctrl+alt` and scroll to slide the row (macOS and Linux; not on Windows
+  yet). When you stop, focus snaps to the column nearest the centre.
+- Click the 1px sliver of a parked column at the screen edge to bring it in.
+- Resize a window by hand and its column keeps the new width.
+- Drag a tiled window and it snaps back when you let go. Float it with `t` to
+  move it freely.
+
+### Commands
+
+| Command | What it does |
+| --- | --- |
+| `spool` | start managing windows |
+| `spool list` | show displays and windows, changing nothing |
+| `spool shortcuts` | print the keyboard shortcuts |
+| `spool doctor` | check permissions, OS settings and other window tools that get in the way, with a fix for each |
+| `spool restore` | bring back windows left off screen if Spool was killed |
+| `spool icon <dir>` | write the app icon as PNGs and a Windows `.ico` |
+| `spool default-config` | print every setting, explained |
+| `spool check-config` | check your config file for errors |
+| `RUST_LOG=spool=debug spool` | run with detailed logs |
+
+## Customising
+
+Settings live in `~/.config/spool/config.toml` (Windows:
+`%APPDATA%\spool\config.toml`). The file is optional; keep only what you change.
+
+```sh
+mkdir -p ~/.config/spool && spool default-config > ~/.config/spool/config.toml
+```
+
+*Open config file* in the menu creates the file with every setting explained
+(if it doesn't exist yet) and opens it in your editor. Press `ctrl+alt+shift+,`
+to apply edits without restarting. A mistake doesn't stop Spool: it keeps the
+defaults and shows what's wrong.
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `gap` | `8` | pixels between windows |
+| `padding` | `8` | pixels between windows and the screen edges |
+| `focus-mode` | `"edge"` | `"edge"` scrolls only as far as needed; `"center"` keeps the focused window centred |
+| `default-width` | `0.5` | width of new windows, as a share of the screen (0–1) |
+| `resize-step` | `0.05` | how much each `=` / `-` press resizes, as a share of the screen |
+| `width-presets` | `[0.333333, 0.5, 0.666667]` | widths `r` cycles through |
+| `ignored-apps` | `[]` | apps never tiled |
+| `scroll-modifiers` | `"ctrl+alt"` | keys to hold while scrolling; `"none"` turns it off |
+| `scroll-speed` | `1.0` | scroll speed; negative reverses the direction |
+| `new-window` | `"after-focused"` | where new windows open: `"after-focused"` or `"end"` of the row |
+| `animation-ms` | `0` | slide windows into place over this many ms (`120` feels smooth); `0` moves them at once |
+| `tile-existing` | `true` | tile windows already open at start; `false` tiles only new ones |
+| `show-position` | `true` | flash the overview after moving between columns |
+
+`ignored-apps` takes the app's identifier, not its display name:
+
+- macOS: the bundle id, e.g. `"com.apple.calculator"`
+- Windows: the executable, e.g. `"calc.exe"`
+- X11: the window class, e.g. `"gimp"`
+
+`spool list` shows the identifier for each open window.
+
+Spool takes **Esc** only while the shortcut list, the welcome panel or the
+pinned overview is on screen, so Esc keeps working in your apps the rest of
+the time.
+
+**Resizing** works like tmux: `ctrl+alt+=` / `ctrl+alt+-` make the focused
+column a step wider or narrower (5% of the screen, set by `resize-step`), and
+with `shift` they make a window in a stack taller or shorter. Dragging a
+window's edge with the mouse does the same: the column keeps the width you
+dragged to, and in a stack the window keeps its height while the others share
+the rest. `r` / `shift+r` jump straight to the `width-presets`, and `f`
+toggles full width.
+
+### Two apps side by side (e.g. to drag and drop)
+
+Say Brave fills the screen and you want to drag files into it from Finder:
+
+- **With app keys:** from Brave, press Finder's key with shift
+  (`ctrl+alt+shift+d` in the example below). Finder moves in beside Brave and
+  the two share the screen.
+- **Without:** jump between the two the usual way (overview click, app switcher,
+  `h` / `l`), then press `` ctrl+alt+shift+` ``: the window you were in before
+  comes beside the one you're in now.
+
+Afterwards `ctrl+alt+f` gives either one the full width back, and `=` / `-`
+change the split.
+
+### App keys
+
+Give an app its own key to jump straight to it:
+
+```toml
+[apps."com.mitchellh.ghostty"]
+key = "ctrl+alt+g"
+
+[apps."com.brave.Browser"]
+key = "ctrl+alt+b"
+
+[apps."com.apple.finder"]
+key = "ctrl+alt+d"
+```
+
+- The key focuses that app's window and scrolls the strip to it. If the app
+  has several windows, pressing it again goes to the next one.
+- **With shift** (`ctrl+alt+shift+g`) it brings the app beside the window
+  you're in instead: the app's nearest window moves into the next column, and
+  the two share the screen half and half. If the app has to open first, its
+  new window lands there. Shift + the key has to be free: with
+  `ctrl+alt+r` as an app key there's no bring key, as `shift+r` is taken.
+- On macOS, if the app has no tiled window (it isn't running, or it floats),
+  the key brings it forward and opens it if needed. On Windows and Linux Spool
+  says there's no window to jump to.
+- The id is the same as for `ignored-apps`; `spool list` shows each window's app
+  name next to its id.
+- A key that's already a shortcut is refused with a message saying which one.
+  To reuse it, free it first with `"ctrl+alt+t" = "none"` under `[bindings]`.
+  Free `ctrl+alt` letters by default: `b d g i m p q s u v x y z`.
+- App keys appear in the shortcut list (`ctrl+alt+/`) as "jump to Ghostty".
+
+Per-app rules use the same identifiers:
+
+```toml
+[apps."com.apple.Terminal"]
+width = 0.333333   # new windows of this app open a third wide
+
+[apps."org.mozilla.firefox"]
+width = 0.666667
+
+[apps."com.apple.calculator"]
+float = true       # never tiled, same as ignored-apps
+```
+
+Every shortcut can be rebound. Your bindings are added to the defaults, and
+`"none"` removes one:
+
+```toml
+focus-mode = "center"
+gap = 12
+width-presets = [0.25, 0.5, 0.75, 1.0]
+ignored-apps = ["com.apple.calculator"]
+
+[bindings]
+"cmd+h" = "focus-left"     # cmd = super = win
+"cmd+l" = "focus-right"
+"ctrl+alt+t" = "none"      # unbind
+```
+
+- Modifiers: `ctrl`, `alt` / `opt`, `shift`, `cmd` / `super` / `win`.
+- Actions: `focus-left`, `focus-right`, `focus-up`, `focus-down`,
+  `focus-first`, `focus-last`, `focus-column-1` … `focus-column-9`,
+  `focus-previous`, `move-left`, `move-right`, `move-up`,
+  `move-down`, `consume-into-left`, `expel`, `grow-width`, `shrink-width`,
+  `grow-height`, `shrink-height`, `cycle-width`,
+  `cycle-width-back`, `toggle-full-width`, `center`, `toggle-float`, `close-window`, `bring-previous`,
+  `move-to-next-display`, `retile`, `toggle-pause`, `toggle-overview`, `show-shortcuts`,
+  `open-config`, `reload-config`, `quit`.
+- A wrong key or action name gives a clear error, and `spool check-config`
+  catches it before you run.
+
+Not customisable yet: other Spaces / virtual desktops, and the look of the
+overlay panels.
+
+## Other window tools
+
+Anything else that moves windows will fight Spool. `spool doctor` finds most
+of these for you. Turn them off:
+
+- **macOS** (System Settings → Desktop & Dock): "Drag windows to screen edges
+  to tile", "Hold ⌥ key while dragging windows to tile", and Stage Manager.
+  Leave "Displays have separate Spaces" on.
+- **Window snappers** (Rectangle, Magnet, Vorssaint's *Window layout*, ...):
+  turn off snapping and their shortcuts. Many of them use `ctrl+option+arrows`,
+  which Spool uses too.
+- **Focus follows mouse / auto-raise** (e.g. Vorssaint's): Spool scrolls to
+  whichever window is focused, so the row would jump as the pointer crosses
+  the screen edges.
+- **"Maximize with the green button"** tools: harmless, but `ctrl+alt+f`
+  does the same and can be toggled back.
+
+App switchers, Dock previews and Dock click actions work with Spool: it
+follows focus and scrolls the chosen window into view.
+
+## Design
+
+- `crates/spool-core`: the platform-free engine. It holds the strip model, the
+  layout maths and the config, and is a state machine fed `Event`s. It talks to
+  the OS only through the `Platform` trait, so it is tested end to end against
+  a fake platform.
+- `crates/spool`: the binary, with one backend per OS behind that trait.
+  - macOS: Accessibility API, Carbon hotkeys, a CGEventTap for scrolling,
+    an `NSStatusItem` menu and a non-activating `NSPanel` overlay.
+  - Windows: WinEvent hooks, `RegisterHotKey`, `SetWindowPos`, a
+    notification-area icon and a layered click-through overlay window.
+  - Linux: X11 through x11rb, using EWMH requests; a StatusNotifierItem tray
+    (ksni) and an override-redirect overlay window.
+- The overview is laid out once, in `crates/spool/src/minimap.rs`, as plain
+  rectangles and labels; each backend only paints them (AppKit views, GDI,
+  core X requests), so all three show the same map.
+- The icon is drawn in code (`crates/spool/src/icon.rs`), so one design gives
+  the menu bar glyph, the tray icons, the `.exe` icon (via `build.rs`) and the
+  macOS `.icns`, with no image files or image libraries.
+
+Speed comes from not touching windows that don't need it:
+
+- Each layout pass computes target frames and moves only the windows whose
+  frame changed.
+- Moves that don't change a window's size are position-only. That is one OS
+  call instead of two, and the app doesn't re-layout its contents.
+- Bursts of events (an app opening five windows) collapse into one pass.
+- Nothing polls: each backend sleeps in its OS event loop until an event or
+  the next timer deadline.
+- On macOS, each window is read in one batched Accessibility call. Windows uses
+  async `SetWindowPos`, so a hung app can't stall the rest.
+
+Animation (`animation-ms`) is off by default: every frame is a real move of
+every sliding window, and some apps redraw slowly when moved. Scrolling never
+animates, since it already follows your fingers.
+
+Off-screen columns are parked in a bottom corner of their display, with 1px
+showing, rather than minimised or moved to other displays. Apps keep running
+normally and never notice.
+
+## Limits
+
+- Only the current Space / virtual desktop is managed.
+- `ctrl+alt` is AltGr on many non-US Windows layouts. Rebind if it clashes.
+- Native fullscreen windows are left alone.
+- Hovering at a screen edge doesn't peek at the next column: that needs global
+  mouse-move monitoring, which wakes Spool on every pointer movement. Click the
+  1px sliver instead.

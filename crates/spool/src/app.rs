@@ -1,0 +1,878 @@
+//! What every platform shares: turning OS input into engine events, the
+//! app-level commands (reload, shortcuts, config, quit), the overlay and tray,
+//! and the batching discipline: handle a whole burst of input, then lay out once.
+
+use std::fmt::Write as _;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use spool_core::{
+    Command, Config, Engine, Event, Key, KeyCombo, Modifiers, Platform, Rect, Resize, Scope,
+    Status, WindowId, WindowMove,
+};
+
+use crate::config_file;
+use crate::minimap::{MapMode, Minimap};
+use crate::ui::{self, Anchor, Overlay, Tray};
+
+/// How long the map stays up after moving around.
+const GLANCE_FOR: Duration = Duration::from_millis(1200);
+/// How long a map opened on purpose stays up after the last thing that happened.
+const PINNED_FOR: Duration = Duration::from_secs(10);
+/// How long notices (pause, warnings) stay up.
+const NOTICE_FOR: Duration = Duration::from_secs(5);
+/// How long the shortcut list stays up unless toggled off.
+const SHORTCUTS_FOR: Duration = Duration::from_secs(20);
+/// How long the first-run welcome stays up unless toggled off.
+const WELCOME_FOR: Duration = Duration::from_secs(45);
+
+/// Closes the shortcut list and the pinned overview. Claimed only while one of
+/// them is up, so Esc keeps working in every app the rest of the time.
+const ESCAPE: KeyCombo = KeyCombo {
+    key: Key::Escape,
+    modifiers: Modifiers::empty(),
+};
+
+/// What an app key does: plain, or with shift.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AppKey {
+    Jump,
+    Bring,
+}
+
+/// Whether Spool holds Esc right now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EscapeKey {
+    Held,
+    Free,
+}
+
+/// Input a backend collects from the OS.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Input {
+    Event(Event),
+    Hotkey(KeyCombo),
+    /// Picked from the tray menu.
+    Command(Command),
+    /// Clicked in the overview.
+    Pick(WindowId),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Flow {
+    Continue,
+    Quit,
+}
+
+/// Whether this is the first time Spool runs on this machine.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FirstRun {
+    Yes,
+    No,
+}
+
+/// The OS services beyond [`Platform`] that only the app layer uses.
+pub trait Backend: Platform {
+    /// Replaces all global hotkeys. Returns the combos the OS refused (usually
+    /// because another app holds them).
+    fn bind_keys(&mut self, combos: &[KeyCombo]) -> Vec<KeyCombo>;
+    /// Starts or stops turning modifier+scroll into [`Event::Scroll`].
+    fn set_scroll_modifiers(
+        &mut self,
+        modifiers: Option<Modifiers>,
+    ) -> Result<(), ScrollUnavailable>;
+    /// Shows (or replaces) the text overlay.
+    fn show_overlay(&mut self, overlay: &Overlay);
+    fn hide_overlay(&mut self);
+    /// Shows (or redraws) the overview. When pinned, a click on a tile arrives
+    /// as [`Input::Pick`]; [`Minimap::hit`] finds its window.
+    fn show_map(&mut self, map: &Minimap);
+    fn hide_map(&mut self);
+    /// Brings an app forward, opening it if it isn't running. `false` where the
+    /// platform can't (then the user is told there's no window to jump to).
+    fn open_app(&mut self, _app: &str) -> bool {
+        false
+    }
+    /// A window's title (for a browser, its current tab), for the overview.
+    fn window_title(&mut self, _window: WindowId) -> Option<String> {
+        None
+    }
+    /// Screen pixels per point, to size the overview (1.0 where the OS
+    /// already works in points, as macOS does).
+    fn ui_scale(&self) -> f64 {
+        1.0
+    }
+    /// Updates the menu bar / tray icon. Picks from its menu arrive as
+    /// [`Input::Command`].
+    fn set_tray(&mut self, tray: &Tray);
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ScrollUnavailable {
+    /// This platform can't do it yet: not worth a warning.
+    #[error("scroll-to-slide is not available here: {0}")]
+    #[cfg_attr(not(windows), allow(dead_code))]
+    NotSupported(&'static str),
+    /// It should work but the OS said no: the user can fix this.
+    #[error("scroll-to-slide is off: {0}")]
+    #[cfg_attr(windows, allow(dead_code))]
+    Refused(&'static str),
+}
+
+/// Everything the app starts from, gathered before the backend exists.
+pub struct Setup {
+    pub config: Config,
+    pub config_path: Option<PathBuf>,
+    /// Found before start-up, e.g. a config file that doesn't parse.
+    pub config_problem: Option<String>,
+    pub first_run: FirstRun,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Showing {
+    Shortcuts,
+    Notice,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Health {
+    Fine,
+    /// A bug hit: windows were rescued, and nothing else is trusted.
+    Crashed,
+}
+
+/// Things the user should know about, by source, so fixing one clears it.
+#[derive(Default)]
+struct Problems {
+    config: Option<String>,
+    shortcuts: Vec<String>,
+    scroll: Option<String>,
+}
+
+impl Problems {
+    fn all(&self) -> Vec<String> {
+        self.config
+            .iter()
+            .chain(&self.shortcuts)
+            .chain(&self.scroll)
+            .cloned()
+            .collect()
+    }
+}
+
+pub struct App<B: Backend> {
+    engine: Engine,
+    backend: B,
+    config_path: Option<PathBuf>,
+    problems: Problems,
+    /// Problems not yet flashed on screen.
+    unannounced: bool,
+    overlay: Option<(Showing, Instant)>,
+    /// The overview: how it's up, until when, and what was last drawn.
+    map: Option<(MapMode, Instant)>,
+    drawn_map: Option<Minimap>,
+    escape: EscapeKey,
+    tray: Option<Tray>,
+    first_run: FirstRun,
+    health: Health,
+}
+
+impl<B: Backend> App<B> {
+    pub fn new(backend: B, setup: Setup) -> Self {
+        let mut app = App {
+            engine: Engine::new(setup.config),
+            backend,
+            config_path: setup.config_path,
+            problems: Problems {
+                config: setup.config_problem,
+                ..Problems::default()
+            },
+            unannounced: false,
+            overlay: None,
+            map: None,
+            drawn_map: None,
+            escape: EscapeKey::Free,
+            tray: None,
+            first_run: setup.first_run,
+            health: Health::Fine,
+        };
+        app.apply_input_config();
+        app
+    }
+
+    pub fn backend_mut(&mut self) -> &mut B {
+        &mut self.backend
+    }
+
+    pub fn start(&mut self, now: Instant) {
+        self.guarded(|app| {
+            app.engine.handle(&mut app.backend, Event::Started, now);
+            app.engine.flush(&mut app.backend, now);
+            let status = app.engine.status();
+            tracing::info!(windows = status.windows, "spool is tiling");
+            if app.first_run == FirstRun::Yes {
+                let config = app.engine.config();
+                let text = ui::welcome_text(config);
+                app.show(Showing::Shortcuts, text, Anchor::Center, now + WELCOME_FOR);
+            }
+            app.after_pass(now, false);
+            Flow::Continue
+        });
+    }
+
+    /// Handles a burst of input, then applies one layout pass.
+    pub fn handle(&mut self, inputs: Vec<Input>, now: Instant) -> Flow {
+        self.guarded(|app| app.handle_burst(inputs, now))
+    }
+
+    /// Runs `f`, which may call into the backend too. If anything panics, every
+    /// window is put back on screen, so a bug can't leave windows parked out of
+    /// sight, and the app asks to quit.
+    pub fn guarded(&mut self, f: impl FnOnce(&mut Self) -> Flow) -> Flow {
+        if self.health == Health::Crashed {
+            return Flow::Quit;
+        }
+        match catch_unwind(AssertUnwindSafe(|| f(self))) {
+            Ok(flow) => flow,
+            Err(_) => {
+                self.health = Health::Crashed;
+                let rescued = catch_unwind(AssertUnwindSafe(|| rescue(&mut self.backend)));
+                tracing::error!(
+                    rescued = rescued.unwrap_or(0),
+                    "Spool hit a bug and stopped; windows were put back on screen. \
+                     Please report the message above."
+                );
+                Flow::Quit
+            }
+        }
+    }
+
+    pub fn next_wakeup(&self) -> Option<Instant> {
+        [
+            self.engine.next_wakeup(),
+            self.overlay.map(|(_, until)| until),
+            self.map.map(|(_, until)| until),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+    }
+
+    #[cfg_attr(windows, allow(dead_code, reason = "Windows handles every wakeup"))]
+    pub fn wakeup_due(&self, now: Instant) -> bool {
+        self.next_wakeup().is_some_and(|t| t <= now)
+    }
+
+    /// Puts every window back on screen before exiting.
+    pub fn shutdown(&mut self) {
+        if self.health == Health::Fine {
+            self.backend.hide_overlay();
+            self.backend.hide_map();
+            self.engine.restore(&mut self.backend);
+        }
+        tracing::info!("windows restored; bye");
+    }
+
+    fn handle_burst(&mut self, inputs: Vec<Input>, now: Instant) -> Flow {
+        let mut moved = false;
+        for input in coalesce(inputs) {
+            let command = match input {
+                Input::Event(event) => {
+                    moved |= matches!(event, Event::Scroll { .. });
+                    self.engine.handle(&mut self.backend, event, now);
+                    continue;
+                }
+                Input::Hotkey(combo) => match self.engine.config().bindings.get(&combo) {
+                    Some(command) => *command,
+                    None => {
+                        let config = self.engine.config();
+                        if let Some(app) = config.app_keys.get(&combo).cloned() {
+                            self.app_key(app, AppKey::Jump, now);
+                        } else if let Some(app) = config.app_bring_keys.get(&combo).cloned() {
+                            self.app_key(app, AppKey::Bring, now);
+                        } else if combo == ESCAPE {
+                            self.dismiss();
+                        }
+                        continue;
+                    }
+                },
+                Input::Command(command) => command,
+                Input::Pick(window) => {
+                    self.engine
+                        .handle(&mut self.backend, Event::FocusWindow(window), now);
+                    self.map = None;
+                    continue;
+                }
+            };
+            match command {
+                Command::Quit => return Flow::Quit,
+                Command::ReloadConfig => self.reload_config(),
+                Command::ShowShortcuts => self.toggle_shortcuts(now),
+                Command::ToggleOverview => {
+                    self.map = match self.map {
+                        Some((MapMode::Pinned, _)) => None,
+                        _ => Some((MapMode::Pinned, now + PINNED_FOR)),
+                    };
+                }
+                Command::OpenConfig => self.open_config(),
+                Command::TogglePause => {
+                    self.engine
+                        .handle(&mut self.backend, Event::Command(command), now);
+                    let text = if self.engine.status().paused {
+                        "Tiling paused: windows stay where you put them"
+                    } else {
+                        "Tiling resumed"
+                    };
+                    self.show(
+                        Showing::Notice,
+                        text.to_owned(),
+                        Anchor::Bottom,
+                        now + NOTICE_FOR,
+                    );
+                }
+                command => {
+                    moved |= shows_map(command);
+                    self.engine
+                        .handle(&mut self.backend, Event::Command(command), now);
+                }
+            }
+        }
+        if self.engine.next_wakeup().is_some_and(|t| t <= now) {
+            self.engine.handle(&mut self.backend, Event::Tick, now);
+        }
+        // An open map stays while it's being used.
+        if let Some((MapMode::Pinned, until)) = &mut self.map {
+            *until = (*until).max(now + PINNED_FOR / 2);
+        }
+        self.engine.flush(&mut self.backend, now);
+        self.after_pass(now, moved);
+        Flow::Continue
+    }
+
+    /// Overlay timeouts, the overview, warnings and the tray, once per pass.
+    fn after_pass(&mut self, now: Instant, moved: bool) {
+        if self.overlay.is_some_and(|(_, until)| until <= now) {
+            self.overlay = None;
+            self.backend.hide_overlay();
+        }
+        let status = self.engine.status();
+        if self.unannounced {
+            self.unannounced = false;
+            let problems = self.problems.all();
+            if !problems.is_empty() {
+                let text: Vec<String> = problems.iter().map(|p| format!("⚠ {p}")).collect();
+                self.show(
+                    Showing::Notice,
+                    text.join("\n"),
+                    Anchor::Bottom,
+                    now + NOTICE_FOR,
+                );
+            }
+        }
+        let busy = matches!(
+            self.overlay,
+            Some((Showing::Shortcuts | Showing::Notice, _))
+        );
+        let pinned = matches!(self.map, Some((MapMode::Pinned, _)));
+        let glance = moved && !busy && !pinned && self.engine.config().show_position;
+        if glance && status.column.is_some_and(|(_, n)| n > 1) {
+            self.map = Some((MapMode::Glance, now + GLANCE_FOR));
+        }
+        self.draw_map(now);
+        self.sync_escape();
+        let tray = Tray::new(&status, &self.problems.all());
+        if self.tray.as_ref() != Some(&tray) {
+            self.backend.set_tray(&tray);
+            self.tray = Some(tray);
+        }
+    }
+
+    /// An app key: to the app's next tiled window, else let the OS bring the
+    /// app forward (opening it if needed); the engine then follows its focus.
+    /// An app's window gets focus, or comes beside the focused one with
+    /// [`AppKey::Bring`]. With no window, the OS brings the app forward,
+    /// opening it if needed, and the engine places its new window.
+    fn app_key(&mut self, app: String, how: AppKey, now: Instant) {
+        let running = self.engine.has_windows_of(&app);
+        let event = match how {
+            AppKey::Jump => running.then(|| Event::FocusApp(app.clone())),
+            AppKey::Bring => Some(Event::BringApp(app.clone())),
+        };
+        if let Some(event) = event {
+            self.engine.handle(&mut self.backend, event, now);
+        }
+        if !running && !self.backend.open_app(&app) {
+            let text = format!("No {} window to jump to", ui::app_title(&app));
+            self.show(Showing::Notice, text, Anchor::Bottom, now + NOTICE_FOR);
+        }
+    }
+
+    /// Esc: closes the shortcut list (or welcome) and the pinned overview.
+    fn dismiss(&mut self) {
+        if matches!(self.overlay, Some((Showing::Shortcuts, _))) {
+            self.overlay = None;
+            self.backend.hide_overlay();
+        }
+        if matches!(self.map, Some((MapMode::Pinned, _))) {
+            self.map = None;
+        }
+    }
+
+    /// Holds Esc exactly while there is something for it to close. Notices and
+    /// the glance after moving don't count: they vanish on their own, and taking
+    /// Esc for that moment would eat a keypress meant for the app.
+    fn sync_escape(&mut self) {
+        let closable = matches!(self.overlay, Some((Showing::Shortcuts, _)))
+            || matches!(self.map, Some((MapMode::Pinned, _)));
+        let config = self.engine.config();
+        let taken = config.bindings.contains_key(&ESCAPE) || config.app_keys.contains_key(&ESCAPE);
+        let wanted = if closable && !taken {
+            EscapeKey::Held
+        } else {
+            EscapeKey::Free
+        };
+        if wanted == self.escape {
+            return;
+        }
+        let mut combos = self.engine.config().hotkeys();
+        if wanted == EscapeKey::Held {
+            combos.push(ESCAPE);
+        }
+        // Other refusals were reported when the bindings were applied; a
+        // refused Esc only means another app holds it, so the panels time out.
+        _ = self.backend.bind_keys(&combos);
+        self.escape = wanted;
+    }
+
+    /// Brings the drawn overview in line with the strip, or takes it down.
+    fn draw_map(&mut self, now: Instant) {
+        if self.map.is_some_and(|(_, until)| until <= now) {
+            self.map = None;
+        }
+        let scale = self.backend.ui_scale();
+        let map = self
+            .map
+            .and_then(|(mode, _)| Some(Minimap::new(&self.engine.overview()?, mode, scale)));
+        // Read fresh each time: a browser's title follows its tab.
+        let backend = &mut self.backend;
+        let map = map.map(|map| map.with_titles(|id| backend.window_title(id)));
+        if map == self.drawn_map {
+            return;
+        }
+        match &map {
+            Some(map) => self.backend.show_map(map),
+            None => self.backend.hide_map(),
+        }
+        self.drawn_map = map;
+    }
+
+    fn show(&mut self, showing: Showing, text: String, anchor: Anchor, until: Instant) {
+        let screen = self.screen();
+        self.backend.show_overlay(&Overlay {
+            text,
+            anchor,
+            screen,
+        });
+        self.overlay = Some((showing, until));
+    }
+
+    fn screen(&mut self) -> Rect {
+        let Status { display, .. } = self.engine.status();
+        display
+            .or_else(|| self.backend.displays().first().map(|d| d.frame))
+            .unwrap_or(Rect::new(0.0, 0.0, 1280.0, 800.0))
+    }
+
+    fn toggle_shortcuts(&mut self, now: Instant) {
+        if matches!(self.overlay, Some((Showing::Shortcuts, _))) {
+            self.overlay = None;
+            self.backend.hide_overlay();
+        } else {
+            let config = self.engine.config();
+            let list = ui::shortcuts_text(config);
+            let text = format!("{list}\n\nEsc closes this.");
+            self.show(
+                Showing::Shortcuts,
+                text,
+                Anchor::Center,
+                now + SHORTCUTS_FOR,
+            );
+        }
+    }
+
+    fn open_config(&mut self) {
+        let Some(path) = self.config_path.clone() else {
+            return;
+        };
+        if let Err(report) = config_file::open_in_editor(&path) {
+            tracing::error!("{report:?}");
+        }
+    }
+
+    fn reload_config(&mut self) {
+        let Some(path) = self.config_path.clone() else {
+            return;
+        };
+        match config_file::load(&path) {
+            Ok(config) => {
+                self.engine.set_config(config);
+                self.problems.config = None;
+                self.apply_input_config();
+                tracing::info!(path = %path.display(), "config reloaded");
+            }
+            Err(report) => {
+                tracing::error!("keeping the old config: {report:?}");
+                self.problems.config = Some(config_file::summary(&report));
+                self.unannounced = true;
+            }
+        }
+    }
+
+    fn apply_input_config(&mut self) {
+        let config = self.engine.config();
+        let combos = config.hotkeys();
+        let scroll = config.scroll_modifiers;
+        // Rebinding drops a held Esc; `sync_escape` takes it again if needed.
+        self.escape = EscapeKey::Free;
+        let mut refused: Vec<String> = self
+            .backend
+            .bind_keys(&combos)
+            .into_iter()
+            .map(|combo| {
+                tracing::warn!(%combo, "shortcut is taken by another app; not bound");
+                format!("{} is taken by another app", ui::combo_text(combo))
+            })
+            .collect();
+        refused.sort();
+        self.problems.shortcuts = refused;
+        self.problems.scroll = match self.backend.set_scroll_modifiers(scroll) {
+            Ok(()) => None,
+            Err(e @ ScrollUnavailable::NotSupported(_)) => {
+                tracing::info!("{e}");
+                None
+            }
+            Err(e @ ScrollUnavailable::Refused(_)) => {
+                tracing::warn!("{e}");
+                Some(e.to_string())
+            }
+        };
+        self.unannounced = !self.problems.all().is_empty();
+    }
+}
+
+/// Moving around shows where you are; other commands don't.
+fn shows_map(command: Command) -> bool {
+    matches!(
+        command,
+        Command::FocusLeft
+            | Command::FocusRight
+            | Command::FocusFirst
+            | Command::FocusLast
+            | Command::FocusColumn(_)
+            | Command::FocusPrevious
+            | Command::MoveLeft
+            | Command::MoveRight
+            | Command::MoveToNextDisplay
+    )
+}
+
+/// Drops repeats of idempotent events in one burst (a window drag sends dozens of
+/// move events) and merges consecutive scrolls, so a burst costs one engine pass.
+fn coalesce(inputs: Vec<Input>) -> Vec<Input> {
+    let mut out: Vec<Input> = Vec::with_capacity(inputs.len());
+    for input in inputs {
+        if let (
+            Input::Event(Event::Scroll { delta, at }),
+            Some(Input::Event(Event::Scroll {
+                delta: total,
+                at: last,
+            })),
+        ) = (&input, out.last_mut())
+        {
+            *total += delta;
+            *last = *at;
+            continue;
+        }
+        let repeat = matches!(&input, Input::Event(e) if is_idempotent(e)) && out.contains(&input);
+        if !repeat {
+            out.push(input);
+        }
+    }
+    out
+}
+
+fn is_idempotent(event: &Event) -> bool {
+    matches!(
+        event,
+        Event::WindowsChanged(_)
+            | Event::FocusChanged
+            | Event::WindowGeometryChanged(_)
+            | Event::DisplaysChanged
+    )
+}
+
+/// Brings every window that is mostly off screen (a parked window Spool could not
+/// restore, say after a crash) back inside the nearest display. Needs no engine
+/// state, so it works from a fresh process: `spool restore`.
+pub fn rescue(p: &mut impl Platform) -> usize {
+    let displays = p.displays();
+    let moves: Vec<WindowMove> = p
+        .windows(Scope::All)
+        .into_iter()
+        .filter_map(|w| {
+            let f = w.frame;
+            let visible: f64 = displays.iter().map(|d| overlap(&f, &d.area)).sum();
+            if visible >= f.width * f.height * 0.5 {
+                return None;
+            }
+            let c = f.center();
+            let home = displays
+                .iter()
+                .min_by(|a, b| a.area.distance_to(c).total_cmp(&b.area.distance_to(c)))?;
+            Some(WindowMove {
+                window: w.id,
+                frame: f.clamped_into(&home.area),
+                resize: Resize::Apply,
+            })
+        })
+        .collect();
+    if !moves.is_empty() {
+        p.set_frames(&moves);
+    }
+    moves.len()
+}
+
+fn overlap(a: &Rect, b: &Rect) -> f64 {
+    let w = a.max_x().min(b.max_x()) - a.x.max(b.x);
+    let h = a.max_y().min(b.max_y()) - a.y.max(b.y);
+    w.max(0.0) * h.max(0.0)
+}
+
+/// A human-readable dump of what a backend sees, for `spool list`.
+pub fn describe(p: &mut impl Platform) -> String {
+    let mut out = String::new();
+    for d in p.displays() {
+        let (f, a) = (d.frame, d.area);
+        _ = writeln!(
+            out,
+            "display {:>10}  frame {}x{} at ({}, {})  usable {}x{} at ({}, {})",
+            d.id.0, f.width, f.height, f.x, f.y, a.width, a.height, a.x, a.y
+        );
+    }
+    let focused = p.focused_window().map(|f| f.window);
+    let mut windows = p.windows(Scope::All);
+    windows.sort_by(|a, b| a.frame.x.total_cmp(&b.frame.x));
+    for w in windows {
+        let mark = if Some(w.id) == focused { "*" } else { " " };
+        _ = writeln!(
+            out,
+            "{mark} window {:>10}  {:<18} {:<36} {}x{} at ({}, {})",
+            w.id.0, w.app_label, w.app_name, w.frame.width, w.frame.height, w.frame.x, w.frame.y
+        );
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use spool_core::{AppId, Display, DisplayId, FocusedWindow, Point, WindowId, WindowInfo};
+
+    #[test]
+    fn bursts_collapse_to_one_event_each_and_scrolls_add_up() {
+        let scroll = |d| {
+            Input::Event(Event::Scroll {
+                delta: d,
+                at: Point::new(1.0, 1.0),
+            })
+        };
+        let moved = Input::Event(Event::WindowGeometryChanged(WindowId(7)));
+        let out = coalesce(vec![
+            moved.clone(),
+            scroll(2.0),
+            scroll(3.0),
+            moved.clone(),
+            moved,
+        ]);
+        assert_eq!(
+            out,
+            vec![
+                Input::Event(Event::WindowGeometryChanged(WindowId(7))),
+                scroll(5.0)
+            ]
+        );
+    }
+
+    /// A screen with one window parked in the corner and one in plain view.
+    struct Screen {
+        frames: Vec<(u64, Rect)>,
+        /// The hotkeys currently bound.
+        keys: Vec<KeyCombo>,
+        /// Apps asked to come forward.
+        opened: Vec<String>,
+    }
+
+    impl Platform for Screen {
+        fn displays(&mut self) -> Vec<Display> {
+            let frame = Rect::new(0.0, 0.0, 1000.0, 800.0);
+            vec![Display {
+                id: DisplayId(1),
+                frame,
+                area: frame,
+            }]
+        }
+        fn windows(&mut self, _scope: Scope) -> Vec<WindowInfo> {
+            self.frames
+                .iter()
+                .map(|&(id, frame)| WindowInfo {
+                    id: WindowId(id),
+                    app: AppId(id),
+                    app_name: String::new(),
+                    app_label: String::new(),
+                    frame,
+                })
+                .collect()
+        }
+        fn focused_window(&mut self) -> Option<FocusedWindow> {
+            None
+        }
+        fn frame(&mut self, _window: WindowId) -> Option<Rect> {
+            None
+        }
+        fn set_frames(&mut self, moves: &[WindowMove]) {
+            for m in moves {
+                self.frames
+                    .iter_mut()
+                    .filter(|(id, _)| *id == m.window.0)
+                    .for_each(|(_, f)| *f = m.frame);
+            }
+        }
+        fn focus(&mut self, _window: WindowId) {}
+        fn close(&mut self, _window: WindowId) {}
+        fn mouse_button_down(&mut self) -> bool {
+            false
+        }
+    }
+
+    impl Backend for Screen {
+        fn bind_keys(&mut self, combos: &[KeyCombo]) -> Vec<KeyCombo> {
+            self.keys = combos.to_vec();
+            Vec::new()
+        }
+        fn set_scroll_modifiers(&mut self, _m: Option<Modifiers>) -> Result<(), ScrollUnavailable> {
+            Ok(())
+        }
+        fn show_overlay(&mut self, _overlay: &Overlay) {}
+        fn hide_overlay(&mut self) {}
+        fn show_map(&mut self, _map: &Minimap) {}
+        fn hide_map(&mut self) {}
+        fn set_tray(&mut self, _tray: &Tray) {}
+        fn open_app(&mut self, app: &str) -> bool {
+            self.opened.push(app.to_owned());
+            true
+        }
+    }
+
+    #[test]
+    fn a_bug_puts_windows_back_and_stops() {
+        let screen = Screen {
+            frames: vec![(1, Rect::new(999.0, 799.0, 500.0, 400.0))],
+            keys: Vec::new(),
+            opened: Vec::new(),
+        };
+        let setup = Setup {
+            config: Config::default(),
+            config_path: None,
+            config_problem: None,
+            first_run: FirstRun::No,
+        };
+        let mut app = App::new(screen, setup);
+        let flow = app.guarded(|_| panic!("a bug"));
+        assert_eq!(flow, Flow::Quit);
+        assert_eq!(
+            app.backend_mut().frames[0].1,
+            Rect::new(500.0, 400.0, 500.0, 400.0)
+        );
+        // It stays stopped: nothing more runs on a broken state.
+        assert_eq!(app.guarded(|_| Flow::Continue), Flow::Quit);
+    }
+
+    #[test]
+    fn esc_closes_the_shortcut_list_and_is_held_only_while_it_shows() {
+        let screen = Screen {
+            frames: Vec::new(),
+            keys: Vec::new(),
+            opened: Vec::new(),
+        };
+        let setup = Setup {
+            config: Config::default(),
+            config_path: None,
+            config_problem: None,
+            first_run: FirstRun::No,
+        };
+        let mut app = App::new(screen, setup);
+        let now = Instant::now();
+        app.start(now);
+        let holds_escape = |app: &mut App<Screen>| app.backend_mut().keys.contains(&ESCAPE);
+        assert!(!holds_escape(&mut app), "Esc stays with the apps");
+
+        app.handle(vec![Input::Command(Command::ShowShortcuts)], now);
+        assert!(holds_escape(&mut app));
+        app.handle(vec![Input::Hotkey(ESCAPE)], now);
+        assert_eq!(app.overlay, None, "Esc closed the list");
+        assert!(!holds_escape(&mut app), "and gave Esc back");
+        // The other shortcuts survive the rebinding.
+        assert!(app.backend_mut().keys.len() > 20);
+    }
+
+    #[test]
+    fn an_app_key_with_no_windows_asks_the_os_to_open_the_app() {
+        let screen = Screen {
+            frames: Vec::new(),
+            keys: Vec::new(),
+            opened: Vec::new(),
+        };
+        let config = Config::parse("[apps.\"com.mitchellh.ghostty\"]\nkey = \"ctrl+alt+g\"\n")
+            .unwrap_or_else(|e| unreachable!("valid config: {e}"));
+        let setup = Setup {
+            config,
+            config_path: None,
+            config_problem: None,
+            first_run: FirstRun::No,
+        };
+        let mut app = App::new(screen, setup);
+        let now = Instant::now();
+        app.start(now);
+        let g: KeyCombo = "ctrl+alt+g".parse().unwrap_or_else(|_| unreachable!());
+        assert!(app.backend_mut().keys.contains(&g), "the app key is bound");
+        app.handle(vec![Input::Hotkey(g)], now);
+        assert_eq!(app.backend_mut().opened, ["com.mitchellh.ghostty"]);
+
+        // With shift: "bring it beside", which also has to open it first.
+        let shift_g: KeyCombo = "ctrl+alt+shift+g"
+            .parse()
+            .unwrap_or_else(|_| unreachable!());
+        assert!(
+            app.backend_mut().keys.contains(&shift_g),
+            "the bring key is bound"
+        );
+        app.handle(vec![Input::Hotkey(shift_g)], now);
+        assert_eq!(app.backend_mut().opened.len(), 2);
+    }
+
+    #[test]
+    fn rescue_brings_back_only_windows_that_are_out_of_sight() {
+        let mut screen = Screen {
+            frames: vec![
+                (1, Rect::new(999.0, 799.0, 500.0, 400.0)),
+                (2, Rect::new(100.0, 100.0, 500.0, 400.0)),
+            ],
+            keys: Vec::new(),
+            opened: Vec::new(),
+        };
+        assert_eq!(rescue(&mut screen), 1);
+        assert_eq!(screen.frames[0].1, Rect::new(500.0, 400.0, 500.0, 400.0));
+        assert_eq!(screen.frames[1].1, Rect::new(100.0, 100.0, 500.0, 400.0));
+    }
+}

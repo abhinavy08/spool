@@ -1,0 +1,1459 @@
+//! The window manager's brain: owns one [`Strip`] per display and keeps real
+//! windows in step with them through a [`Platform`].
+//!
+//! The engine never blocks and never owns a thread. A backend feeds it [`Event`]s
+//! from the OS, calls [`Engine::flush`] once the burst is drained (so a flurry of
+//! events costs one layout pass), and wakes it with [`Event::Tick`] at
+//! [`Engine::next_wakeup`].
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::mem;
+use std::time::{Duration, Instant};
+
+use crate::command::Command;
+use crate::config::Config;
+use crate::geometry::{AppId, Display, DisplayId, Point, Rect, WindowId};
+use crate::layout::{Direction, Span};
+use crate::strip::{ColumnWidth, Focus, Slot, Strip};
+
+/// Our own moves echo back as move/resize events, late. Wait this long after the
+/// last one before deciding whether the user moved or resized a window.
+const VERIFY_DELAY: Duration = Duration::from_millis(350);
+/// After a scroll gesture stops, focus snaps to the middle column after this long.
+const SNAP_DELAY: Duration = Duration::from_millis(250);
+/// After we focus a window, focus events already in flight for other windows are stale.
+const FOCUS_GRACE: Duration = Duration::from_millis(500);
+/// Pixel slack when comparing a window's frame with the one we set.
+const TOLERANCE: f64 = 2.0;
+/// The narrowest shrink-width goes, as a share of the screen.
+const MIN_COLUMN_SHARE: f64 = 0.1;
+/// Time between animation frames (about 60 per second).
+const FRAME: Duration = Duration::from_millis(16);
+/// How many vanished windows' places are remembered.
+const REMEMBERED: usize = 64;
+
+/// Which windows a query covers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Scope {
+    All,
+    App(AppId),
+}
+
+/// A window the backend considers tileable: a normal, resizable, visible window
+/// (not a dialog, panel, minimised or full-screen window).
+#[derive(Clone, Debug, PartialEq)]
+pub struct WindowInfo {
+    pub id: WindowId,
+    pub app: AppId,
+    /// Matched against `ignored-apps`: bundle id, executable name or WM_CLASS.
+    pub app_name: String,
+    /// The app's name as people know it ("Ghostty"), for showing.
+    pub app_label: String,
+    pub frame: Rect,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FocusedWindow {
+    pub window: WindowId,
+    pub app: AppId,
+}
+
+/// Whether a [`WindowMove`] changes the window's size or only its position.
+/// Position-only moves are much cheaper on every platform.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Resize {
+    Keep,
+    Apply,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WindowMove {
+    pub window: WindowId,
+    pub frame: Rect,
+    pub resize: Resize,
+}
+
+/// What the engine needs from an OS. One implementation per platform.
+pub trait Platform {
+    /// All displays, the primary (menu bar / taskbar) one first.
+    fn displays(&mut self) -> Vec<Display>;
+    /// Every tileable window in `scope`, on the current macOS Space / virtual desktop.
+    /// Windows that drop out of this list leave the strip, and come back when they reappear.
+    fn windows(&mut self, scope: Scope) -> Vec<WindowInfo>;
+    fn focused_window(&mut self) -> Option<FocusedWindow>;
+    fn frame(&mut self, window: WindowId) -> Option<Rect>;
+    /// Applies a batch of moves; backends may reorder or batch them.
+    fn set_frames(&mut self, moves: &[WindowMove]);
+    /// Raises and focuses a window, activating its app.
+    fn focus(&mut self, window: WindowId);
+    /// Asks a window to close, as its close button would (the app may ask to
+    /// save first). It leaves the strip when the OS reports it gone.
+    fn close(&mut self, window: WindowId);
+    /// The user is dragging something: hold off judging window geometry.
+    fn mouse_button_down(&mut self) -> bool;
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Event {
+    /// First event: discover existing windows, keeping their left-to-right order.
+    Started,
+    /// Windows may have appeared or gone (created, closed, minimised, hidden...).
+    WindowsChanged(Scope),
+    AppTerminated(AppId),
+    /// A window was closed or minimised.
+    WindowGone(WindowId),
+    /// OS focus moved (click, app switcher, Dock).
+    FocusChanged,
+    /// A window moved or resized, possibly because we moved it.
+    WindowGeometryChanged(WindowId),
+    DisplaysChanged,
+    Command(Command),
+    /// The user picked this window (in the overview): focus it and scroll to it.
+    FocusWindow(WindowId),
+    /// Jump to an app (by id, as in `ignored-apps`): to its next window after
+    /// the focused one, in strip order, the active display first.
+    FocusApp(String),
+    /// Bring an app's nearest window beside the focused one, the two sharing
+    /// the screen half and half. With no window of the app yet, its next new
+    /// window (within a few seconds, while the app opens) goes there.
+    BringApp(String),
+    /// A scroll gesture with the scroll modifiers held, at a screen point.
+    Scroll {
+        delta: f64,
+        at: Point,
+    },
+    /// [`Engine::next_wakeup`] has passed.
+    Tick,
+}
+
+/// A snapshot of the active display's strip: what the overview draws.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Overview {
+    /// The display's usable area, in screen coordinates.
+    pub area: Rect,
+    /// Every column, left to right; spans are in strip coordinates.
+    pub columns: Vec<OverviewColumn>,
+    /// The part of the strip that is on screen.
+    pub view: Span,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct OverviewColumn {
+    pub span: Span,
+    /// Top to bottom.
+    pub windows: Vec<OverviewWindow>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct OverviewWindow {
+    pub id: WindowId,
+    /// The app's name as people know it.
+    pub app_name: String,
+    /// The strip's focused window.
+    pub focused: bool,
+}
+
+/// Whether a layout pass may scroll the viewport to show the focused column.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum View {
+    Keep,
+    Reveal,
+}
+
+/// See [`Event::BringApp`].
+#[derive(Clone, Debug)]
+struct PendingBring {
+    app: String,
+    /// The window to put the app's new window beside.
+    anchor: WindowId,
+    until: Instant,
+}
+
+/// How long [`Event::BringApp`] waits for an app that has no window yet.
+const BRING_WAIT: Duration = Duration::from_secs(5);
+
+/// Whether a layout pass may slide windows (when animation is on) or jumps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Motion {
+    Animate,
+    Jump,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Pass {
+    view: View,
+    motion: Motion,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mode {
+    Tiling,
+    Paused,
+}
+
+/// Whether the first scan tiles the windows it finds or leaves them floating.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Existing {
+    Tile,
+    Leave,
+}
+
+/// Where a window was when it left the strip (closed, minimised, moved to another
+/// Space), so that it can come back to the same place.
+#[derive(Clone, Copy, Debug)]
+struct Remembered {
+    window: WindowId,
+    display: DisplayId,
+    index: usize,
+    /// The first window of the column on its left, to re-insert after.
+    left: Option<WindowId>,
+    /// Another window of its column, if it was stacked.
+    stacked_with: Option<WindowId>,
+    width: ColumnWidth,
+}
+
+impl Remembered {
+    fn of(strip: &Strip, display: DisplayId, window: WindowId) -> Option<Remembered> {
+        let (index, _) = strip.location(window)?;
+        let columns = strip.columns();
+        let column = columns.get(index)?;
+        Some(Remembered {
+            window,
+            display,
+            index,
+            left: index
+                .checked_sub(1)
+                .and_then(|i| columns.get(i))
+                .and_then(|c| c.windows().first().copied()),
+            stacked_with: column.windows().iter().copied().find(|&w| w != window),
+            width: column.width(),
+        })
+    }
+}
+
+/// One window sliding from `from` to `to`, then settling at `end` (`to`, or a
+/// parking spot when it slides off screen).
+#[derive(Clone, Copy, Debug)]
+struct Track {
+    window: WindowId,
+    display: DisplayId,
+    start: Instant,
+    from: Rect,
+    to: Rect,
+    end: Rect,
+}
+
+/// A window whose target frame changed in a layout pass.
+struct Change {
+    window: WindowId,
+    display: DisplayId,
+    /// Where it appears to be now, on the strip's coordinates.
+    from: Option<Rect>,
+    /// Its slot in the strip.
+    slot: Rect,
+    /// Its final frame: the slot, or a parking spot.
+    end: Rect,
+}
+
+#[derive(Debug)]
+struct Managed {
+    app: AppId,
+    app_name: String,
+    app_label: String,
+    /// The final frame we last asked for. Geometry that matches it is our own doing.
+    last_applied: Option<Rect>,
+    /// The frame we last actually set (mid-animation, an in-between one).
+    shown: Option<Rect>,
+    /// Its slot in the strip at the last layout, even while parked.
+    slot: Option<Rect>,
+    /// Parked in a corner because its column is outside the viewport.
+    parked: bool,
+    /// The mouse was down while it moved: the user is dragging it.
+    user_touched: bool,
+}
+
+/// A summary for status displays and logs.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Status {
+    pub windows: usize,
+    /// `(focused column, column count)` on the active display, both 1-based count.
+    pub column: Option<(usize, usize)>,
+    /// Tiling is paused: windows are left where they are.
+    pub paused: bool,
+    /// The active display's frame, for placing overlays.
+    pub display: Option<Rect>,
+}
+
+#[derive(Debug)]
+pub struct Engine {
+    config: Config,
+    displays: Vec<Display>,
+    strips: HashMap<DisplayId, Strip>,
+    windows: HashMap<WindowId, Managed>,
+    floating: HashSet<WindowId>,
+    active_display: Option<DisplayId>,
+    pending_focus: Option<(WindowId, Instant)>,
+    verify: HashSet<WindowId>,
+    verify_at: Option<Instant>,
+    snap_at: Option<(DisplayId, Instant)>,
+    dirty: HashMap<DisplayId, Pass>,
+    focus_request: Option<WindowId>,
+    mode: Mode,
+    remembered: VecDeque<Remembered>,
+    tracks: Vec<Track>,
+    next_frame: Option<Instant>,
+    last_focused: Option<WindowId>,
+    previous_focused: Option<WindowId>,
+    /// An app asked to come beside a window before it had one to bring.
+    bring_pending: Option<PendingBring>,
+}
+
+impl Engine {
+    pub fn new(config: Config) -> Self {
+        Self {
+            config,
+            displays: Vec::new(),
+            strips: HashMap::new(),
+            windows: HashMap::new(),
+            floating: HashSet::new(),
+            active_display: None,
+            pending_focus: None,
+            verify: HashSet::new(),
+            verify_at: None,
+            snap_at: None,
+            dirty: HashMap::new(),
+            focus_request: None,
+            mode: Mode::Tiling,
+            remembered: VecDeque::new(),
+            tracks: Vec::new(),
+            next_frame: None,
+            last_focused: None,
+            previous_focused: None,
+            bring_pending: None,
+        }
+    }
+
+    pub fn config(&self) -> &Config {
+        &self.config
+    }
+
+    /// Swaps in a new config; takes effect at the next [`Engine::flush`].
+    pub fn set_config(&mut self, config: Config) {
+        self.config = config;
+        let ignored: Vec<WindowId> = self
+            .windows
+            .iter()
+            .filter(|(_, m)| self.config.is_floating_app(&m.app_name))
+            .map(|(&id, _)| id)
+            .collect();
+        ignored.into_iter().for_each(|id| self.remove(id));
+        self.mark_all();
+    }
+
+    pub fn status(&self) -> Status {
+        let column = self
+            .current_display()
+            .and_then(|d| self.strips.get(&d))
+            .filter(|s| !s.is_empty())
+            .map(|s| (s.focused_index() + 1, s.columns().len()));
+        Status {
+            windows: self.windows.len(),
+            column,
+            paused: self.mode == Mode::Paused,
+            display: self
+                .current_display()
+                .and_then(|d| self.display(d))
+                .map(|d| d.frame),
+        }
+    }
+
+    /// The active display's strip, measured for drawing a map of it. `None`
+    /// when there is nothing to show (no windows, or tiling paused).
+    pub fn overview(&self) -> Option<Overview> {
+        let d = self.current_display()?;
+        let area = self.display(d)?.area;
+        let strip = self.strips.get(&d).filter(|s| !s.is_empty())?;
+        let s = self.config.layout_settings();
+        let vw = s.viewport_width(&area);
+        let focused = strip.focused_window();
+        let columns = strip
+            .columns()
+            .iter()
+            .zip(strip.spans(vw, s.gap))
+            .map(|(column, span)| OverviewColumn {
+                span,
+                windows: column
+                    .windows()
+                    .iter()
+                    .map(|&id| OverviewWindow {
+                        id,
+                        app_name: self
+                            .windows
+                            .get(&id)
+                            .map(|m| m.app_label.clone())
+                            .unwrap_or_default(),
+                        focused: Some(id) == focused,
+                    })
+                    .collect(),
+            })
+            .collect();
+        Some(Overview {
+            area,
+            columns,
+            view: Span {
+                x: strip.viewport_x,
+                width: vw,
+            },
+        })
+    }
+
+    /// The strip of a display, for inspection.
+    pub fn strip(&self, display: DisplayId) -> Option<&Strip> {
+        self.strips.get(&display)
+    }
+
+    /// When the backend must send [`Event::Tick`].
+    pub fn next_wakeup(&self) -> Option<Instant> {
+        [
+            self.verify_at,
+            self.snap_at.map(|(_, at)| at),
+            self.next_frame,
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+    }
+
+    pub fn handle<P: Platform>(&mut self, p: &mut P, event: Event, now: Instant) {
+        if self.bring_pending.as_ref().is_some_and(|b| b.until <= now) {
+            self.bring_pending = None;
+        }
+        if self.mode == Mode::Paused {
+            if event == Event::Command(Command::TogglePause) {
+                self.resume(p, now);
+            }
+            return;
+        }
+        match event {
+            Event::Started => {
+                self.refresh_displays(p);
+                let existing = if self.config.tile_existing {
+                    Existing::Tile
+                } else {
+                    Existing::Leave
+                };
+                self.discover(p, existing);
+                self.follow_focus(p, now);
+            }
+            Event::WindowsChanged(scope) => self.reconcile(p, scope),
+            Event::AppTerminated(app) => {
+                let ids: Vec<WindowId> = self
+                    .windows
+                    .iter()
+                    .filter(|(_, m)| m.app == app)
+                    .map(|(&id, _)| id)
+                    .collect();
+                ids.into_iter().for_each(|id| self.remove(id));
+            }
+            Event::WindowGone(id) => self.remove(id),
+            Event::FocusChanged => self.follow_focus(p, now),
+            Event::WindowGeometryChanged(id) => {
+                if let Some(m) = self.windows.get_mut(&id) {
+                    m.user_touched |= p.mouse_button_down();
+                    self.verify.insert(id);
+                    self.verify_at = Some(now + VERIFY_DELAY);
+                }
+            }
+            Event::DisplaysChanged => self.refresh_displays(p),
+            Event::Command(command) => self.command(p, command),
+            Event::FocusWindow(id) => self.focus_window(id),
+            Event::FocusApp(app) => self.focus_app(&app),
+            Event::BringApp(app) => self.bring_app(app, now),
+            Event::Scroll { delta, at } => self.scroll(delta, at, now),
+            Event::Tick => self.tick(p, now),
+        }
+    }
+
+    /// Applies every pending layout in one batch (or starts sliding windows there,
+    /// when animation is on), steps any running animation, then focuses.
+    pub fn flush<P: Platform>(&mut self, p: &mut P, now: Instant) {
+        let animate = self.config.animation_ms > 0;
+        let mut moves = Vec::new();
+        let mut started = false;
+        for (d, pass) in mem::take(&mut self.dirty) {
+            for change in self.layout(d, pass.view) {
+                let from = change
+                    .from
+                    .filter(|f| animate && pass.motion == Motion::Animate && *f != change.slot);
+                self.tracks.retain(|t| t.window != change.window);
+                match from {
+                    Some(from) => {
+                        self.tracks.push(Track {
+                            window: change.window,
+                            display: change.display,
+                            start: now,
+                            from,
+                            to: change.slot,
+                            end: change.end,
+                        });
+                        started = true;
+                    }
+                    None => moves.extend(self.show(change.window, change.end)),
+                }
+            }
+        }
+        if !moves.is_empty() {
+            p.set_frames(&moves);
+        }
+        if started || self.next_frame.is_some_and(|t| t <= now) {
+            self.step_animation(p, now);
+        }
+        if let Some(id) = self.focus_request.take() {
+            p.focus(id);
+            self.pending_focus = Some((id, now + FOCUS_GRACE));
+        }
+        self.note_focus();
+    }
+
+    /// Puts every managed window fully on screen, e.g. before quitting, so none is
+    /// left stranded in a parking corner.
+    pub fn restore<P: Platform>(&mut self, p: &mut P) {
+        self.tracks.clear();
+        self.next_frame = None;
+        let s = self.config.layout_settings();
+        let moves: Vec<WindowMove> = self
+            .displays
+            .iter()
+            .filter_map(|display| self.strips.get(&display.id).map(|strip| (display, strip)))
+            .flat_map(|(display, strip)| {
+                strip
+                    .placements(&display.area, &s)
+                    .into_iter()
+                    .map(|pl| WindowMove {
+                        window: pl.window,
+                        frame: pl.frame.clamped_into(&display.area),
+                        resize: Resize::Apply,
+                    })
+            })
+            .collect();
+        p.set_frames(&moves);
+    }
+
+    // ---- commands ----
+
+    fn command<P: Platform>(&mut self, p: &mut P, command: Command) {
+        match command {
+            Command::Retile => {
+                self.windows.values_mut().for_each(Managed::forget);
+                self.reconcile(p, Scope::All);
+                self.mark_all();
+                return;
+            }
+            Command::ToggleFloat => return self.toggle_float(p),
+            Command::CloseWindow => {
+                // The window the OS has focused, so a floating one closes too.
+                let target = p.focused_window().map(|f| f.window).or_else(|| {
+                    self.current_display()
+                        .and_then(|d| self.strips.get(&d))
+                        .and_then(Strip::focused_window)
+                });
+                if let Some(window) = target {
+                    p.close(window);
+                }
+                return;
+            }
+            Command::MoveToNextDisplay => return self.move_to_next_display(),
+            Command::TogglePause => return self.pause(p),
+            Command::FocusPrevious => return self.focus_previous(),
+            Command::BringPrevious => return self.bring_previous(),
+            c if c.is_app_level() => return,
+            _ => {}
+        }
+
+        let Some(d) = self.current_display() else {
+            return;
+        };
+        let Some(area) = self.display(d).map(|display| display.area) else {
+            return;
+        };
+        let s = self.config.layout_settings();
+        let presets = &self.config.width_presets;
+        let resize_step = self.config.resize_step;
+        let Some(strip) = self.strips.get_mut(&d).filter(|s| !s.is_empty()) else {
+            return;
+        };
+        let before = strip.focused_window();
+        let mut view = View::Reveal;
+        match command {
+            Command::FocusLeft => _ = strip.focus_left(),
+            Command::FocusRight => _ = strip.focus_right(),
+            Command::FocusUp => _ = strip.focus_up(),
+            Command::FocusDown => _ = strip.focus_down(),
+            Command::FocusFirst => _ = strip.focus_first(),
+            Command::FocusLast => _ = strip.focus_last(),
+            Command::FocusColumn(n) => _ = strip.focus_column(n.index()),
+            Command::MoveLeft => _ = strip.move_column_left(),
+            Command::MoveRight => _ = strip.move_column_right(),
+            Command::MoveUp => _ = strip.move_window_up(),
+            Command::MoveDown => _ = strip.move_window_down(),
+            Command::ConsumeIntoLeft => _ = strip.consume_into_left(),
+            Command::Expel => _ = strip.expel(),
+            Command::ToggleFullWidth => strip.toggle_full_width(),
+            Command::GrowWidth | Command::ShrinkWidth => {
+                let vw = s.viewport_width(&area);
+                let step = if command == Command::GrowWidth {
+                    resize_step
+                } else {
+                    -resize_step
+                };
+                if let Some(width) = strip.focused_column().map(|c| c.width()) {
+                    let pixels =
+                        (width.pixels(vw, s.gap) + step * vw).clamp(MIN_COLUMN_SHARE * vw, vw);
+                    // A share, not pixels, so it scales with the display like a preset.
+                    let share = ((pixels + s.gap) / (vw + s.gap)).min(1.0);
+                    strip.set_focused_width(ColumnWidth::Fraction(share));
+                }
+            }
+            Command::GrowHeight => _ = strip.resize_focused_row(resize_step),
+            Command::ShrinkHeight => _ = strip.resize_focused_row(-resize_step),
+            Command::CycleWidth | Command::CycleWidthBack => {
+                let direction = if command == Command::CycleWidth {
+                    Direction::Forward
+                } else {
+                    Direction::Backward
+                };
+                if let Some(width) = strip.focused_column().map(|c| c.width()) {
+                    let vw = s.viewport_width(&area);
+                    strip.set_focused_width(width.cycled(presets, vw, s.gap, direction));
+                }
+            }
+            Command::Center => {
+                strip.center_focused(&area, &s);
+                view = View::Keep;
+            }
+            Command::Retile
+            | Command::ToggleFloat
+            | Command::CloseWindow
+            | Command::MoveToNextDisplay
+            | Command::TogglePause
+            | Command::FocusPrevious
+            | Command::BringPrevious
+            | Command::ShowShortcuts
+            | Command::ToggleOverview
+            | Command::OpenConfig
+            | Command::ReloadConfig
+            | Command::Quit => {}
+        }
+        let after = strip.focused_window();
+        self.mark(d, view);
+        if after != before {
+            self.focus_request = after;
+        }
+    }
+
+    /// Puts every window back on screen and stops managing them until resumed.
+    fn pause<P: Platform>(&mut self, p: &mut P) {
+        self.restore(p);
+        self.strips.values_mut().for_each(|s| *s = Strip::default());
+        self.windows.clear();
+        self.floating.clear();
+        self.verify.clear();
+        self.remembered.clear();
+        self.dirty.clear();
+        (
+            self.verify_at,
+            self.snap_at,
+            self.focus_request,
+            self.pending_focus,
+        ) = (None, None, None, None);
+        (self.last_focused, self.previous_focused) = (None, None);
+        self.mode = Mode::Paused;
+    }
+
+    /// Tiles everything again, in the windows' current left-to-right order.
+    fn resume<P: Platform>(&mut self, p: &mut P, now: Instant) {
+        self.mode = Mode::Tiling;
+        self.refresh_displays(p);
+        self.discover(p, Existing::Tile);
+        self.follow_focus(p, now);
+    }
+
+    fn focus_previous(&mut self) {
+        if let Some(target) = self.previous_focused {
+            self.focus_window(target);
+        }
+    }
+
+    /// The tiled window that has focus on the active display.
+    fn focused_tiled(&self) -> Option<WindowId> {
+        self.current_display()
+            .and_then(|d| self.strips.get(&d))
+            .and_then(Strip::focused_window)
+    }
+
+    fn bring_previous(&mut self) {
+        if let (Some(anchor), Some(target)) = (self.focused_tiled(), self.previous_focused) {
+            self.bring_beside(anchor, target);
+        }
+    }
+
+    fn bring_app(&mut self, app: String, now: Instant) {
+        let Some(anchor) = self.focused_tiled() else {
+            return;
+        };
+        let is_app = |id: &WindowId| {
+            self.windows
+                .get(id)
+                .is_some_and(|m| m.app_name.eq_ignore_ascii_case(&app))
+        };
+        let target = self
+            .windows_from_focus()
+            .into_iter()
+            .find(|id| *id != anchor && is_app(id));
+        match target {
+            Some(target) => self.bring_beside(anchor, target),
+            // The app is opening (or has no window yet): place its next one.
+            None if !self.has_windows_of(&app) => {
+                self.bring_pending = Some(PendingBring {
+                    app,
+                    anchor,
+                    until: now + BRING_WAIT,
+                });
+            }
+            None => {}
+        }
+    }
+
+    /// Puts `target` in its own column just right of `anchor`'s, both half the
+    /// screen wide, and scrolls so the two fill the screen together.
+    fn bring_beside(&mut self, anchor: WindowId, target: WindowId) {
+        if anchor == target {
+            return;
+        }
+        let (Some(d), Some(from)) = (self.display_of(anchor), self.display_of(target)) else {
+            return;
+        };
+        let Some(area) = self.display(d).map(|display| display.area) else {
+            return;
+        };
+        let s = self.config.layout_settings();
+        if let Some(strip) = self.strips.get_mut(&from) {
+            strip.remove(target);
+        }
+        if from != d {
+            self.mark(from, View::Reveal);
+        }
+        let Some(strip) = self.strips.get_mut(&d) else {
+            return;
+        };
+        let half = ColumnWidth::Fraction(0.5);
+        strip.focus(anchor);
+        strip.set_width_of(anchor, half);
+        strip.insert(target, half, Slot::AfterFocused, Focus::Take);
+        // Two halves fill the viewport exactly: start it at the left one.
+        let vw = s.viewport_width(&area);
+        if let Some(span) = strip
+            .location(anchor)
+            .and_then(|(c, _)| strip.spans(vw, s.gap).get(c).copied())
+        {
+            strip.viewport_x = span.x;
+        }
+        self.active_display = Some(d);
+        self.mark(d, View::Keep);
+        self.focus_request = Some(target);
+    }
+
+    /// Every tiled window in strip order: the active display first, then the
+    /// others in display order. Starts just after the focused window, so the
+    /// first match is "the next one".
+    fn windows_from_focus(&self) -> Vec<WindowId> {
+        let current = self.current_display();
+        let order = current.into_iter().chain(
+            self.displays
+                .iter()
+                .map(|d| d.id)
+                .filter(|&d| Some(d) != current),
+        );
+        let all: Vec<WindowId> = order
+            .filter_map(|d| self.strips.get(&d))
+            .flat_map(Strip::windows)
+            .collect();
+        let focused = current
+            .and_then(|d| self.strips.get(&d))
+            .and_then(Strip::focused_window);
+        let split = focused
+            .and_then(|f| all.iter().position(|&id| id == f))
+            .map_or(0, |i| i + 1);
+        all[split..].iter().chain(&all[..split]).copied().collect()
+    }
+
+    /// Whether any of an app's windows is tiled.
+    pub fn has_windows_of(&self, app: &str) -> bool {
+        self.windows
+            .values()
+            .any(|m| m.app_name.eq_ignore_ascii_case(app))
+    }
+
+    fn focus_app(&mut self, app: &str) {
+        let target = self.windows_from_focus().into_iter().find(|id| {
+            self.windows
+                .get(id)
+                .is_some_and(|m| m.app_name.eq_ignore_ascii_case(app))
+        });
+        if let Some(target) = target {
+            self.focus_window(target);
+        }
+    }
+
+    /// Focuses a tiled window and scrolls its strip to it.
+    fn focus_window(&mut self, target: WindowId) {
+        if !self.windows.contains_key(&target) {
+            return;
+        }
+        let Some(d) = self.display_of(target) else {
+            return;
+        };
+        if let Some(strip) = self.strips.get_mut(&d) {
+            strip.focus(target);
+        }
+        self.active_display = Some(d);
+        self.mark(d, View::Reveal);
+        self.focus_request = Some(target);
+    }
+
+    /// Remembers the last two focused windows, for [`Command::FocusPrevious`].
+    fn note_focus(&mut self) {
+        let current = self
+            .current_display()
+            .and_then(|d| self.strips.get(&d))
+            .and_then(Strip::focused_window);
+        if current != self.last_focused {
+            if let Some(last) = self.last_focused.filter(|id| self.windows.contains_key(id)) {
+                self.previous_focused = Some(last);
+            }
+            self.last_focused = current;
+        }
+    }
+
+    fn toggle_float<P: Platform>(&mut self, p: &mut P) {
+        let Some(focused) = p.focused_window() else {
+            return;
+        };
+        let id = focused.window;
+        if self.windows.contains_key(&id) {
+            let area = self
+                .display_of(id)
+                .and_then(|d| self.display(d))
+                .map(|d| d.area);
+            self.remove(id);
+            self.floating.insert(id);
+            // Pull it fully on screen and centre it, so it can't stay parked.
+            if let (Some(area), Some(frame)) = (area, p.frame(id)) {
+                let (w, h) = (
+                    frame.width.min(area.width * 0.8),
+                    frame.height.min(area.height * 0.8),
+                );
+                let c = area.center();
+                let frame = Rect::new(c.x - w / 2.0, c.y - h / 2.0, w, h).rounded();
+                p.set_frames(&[WindowMove {
+                    window: id,
+                    frame,
+                    resize: Resize::Apply,
+                }]);
+            }
+            self.focus_request = Some(id);
+        } else if self.floating.remove(&id) {
+            self.reconcile(p, Scope::App(focused.app));
+        }
+    }
+
+    fn move_to_next_display(&mut self) {
+        let Some(from) = self.current_display() else {
+            return;
+        };
+        let mut ordered: Vec<&Display> = self.displays.iter().collect();
+        if ordered.len() < 2 {
+            return;
+        }
+        ordered.sort_by(|a, b| {
+            a.frame
+                .x
+                .total_cmp(&b.frame.x)
+                .then(a.frame.y.total_cmp(&b.frame.y))
+        });
+        let Some(i) = ordered.iter().position(|d| d.id == from) else {
+            return;
+        };
+        let to = ordered[(i + 1) % ordered.len()].id;
+        let Some(strip) = self.strips.get_mut(&from) else {
+            return;
+        };
+        let (Some(id), Some(width)) = (
+            strip.focused_window(),
+            strip.focused_column().map(|c| c.width()),
+        ) else {
+            return;
+        };
+        strip.remove(id);
+        self.strips
+            .entry(to)
+            .or_default()
+            .insert(id, width, Slot::AfterFocused, Focus::Take);
+        self.active_display = Some(to);
+        self.mark(from, View::Reveal);
+        self.mark(to, View::Reveal);
+        self.focus_request = Some(id);
+    }
+
+    fn scroll(&mut self, delta: f64, at: Point, now: Instant) {
+        let Some(d) = self
+            .displays
+            .iter()
+            .find(|d| d.frame.contains(at))
+            .map(|d| d.id)
+            .or(self.current_display())
+        else {
+            return;
+        };
+        let Some(area) = self.display(d).map(|d| d.area) else {
+            return;
+        };
+        let s = self.config.layout_settings();
+        let speed = self.config.scroll_speed;
+        let Some(strip) = self.strips.get_mut(&d).filter(|s| !s.is_empty()) else {
+            return;
+        };
+        let vw = s.viewport_width(&area);
+        let total = strip.total_width(vw, s.gap);
+        strip.viewport_x =
+            (strip.viewport_x - delta * speed).clamp(-vw / 2.0, (total - vw / 2.0).max(0.0));
+        // The gesture is the animation: follow the fingers without delay.
+        self.mark_with(
+            d,
+            Pass {
+                view: View::Keep,
+                motion: Motion::Jump,
+            },
+        );
+        self.snap_at = Some((d, now + SNAP_DELAY));
+    }
+
+    fn tick<P: Platform>(&mut self, p: &mut P, now: Instant) {
+        if let Some(at) = self.verify_at
+            && at <= now
+        {
+            if p.mouse_button_down() {
+                self.verify_at = Some(now + VERIFY_DELAY);
+            } else {
+                self.verify_at = None;
+                self.verify(p);
+            }
+        }
+        if let Some((d, at)) = self.snap_at
+            && at <= now
+        {
+            self.snap_at = None;
+            self.snap(d);
+        }
+    }
+
+    /// For a window stacked with others: the height its column shares out
+    /// between them (the screen's height less padding and gaps).
+    fn stack_height(&self, d: DisplayId, id: WindowId) -> Option<f64> {
+        let area = self.display(d)?.area;
+        let column = self
+            .strips
+            .get(&d)?
+            .columns()
+            .iter()
+            .find(|c| c.windows().contains(&id))?;
+        let n = column.windows().len();
+        let s = self.config.layout_settings();
+        let gaps = f64::from(u32::try_from(n.saturating_sub(1)).ok()?) * s.gap;
+        (n > 1).then(|| (area.height - 2.0 * s.padding - gaps).max(1.0))
+    }
+
+    /// Once scrolling stops, focus the column nearest the middle.
+    fn snap(&mut self, d: DisplayId) {
+        let Some(area) = self.display(d).map(|d| d.area) else {
+            return;
+        };
+        let s = self.config.layout_settings();
+        let Some(strip) = self.strips.get_mut(&d) else {
+            return;
+        };
+        let changed = strip
+            .nearest_column_to_center(&area, &s)
+            .is_some_and(|i| strip.focus_column(i));
+        let focused = strip.focused_window();
+        self.active_display = Some(d);
+        self.mark(d, View::Reveal);
+        if changed {
+            self.focus_request = focused;
+        }
+    }
+
+    /// Compares windows that moved with what we last set them to.
+    fn verify<P: Platform>(&mut self, p: &mut P) {
+        let mut marks = Vec::new();
+        for id in mem::take(&mut self.verify) {
+            let Some(d) = self.display_of(id) else {
+                continue;
+            };
+            let rows_height = self.stack_height(d, id);
+            let Some(m) = self.windows.get_mut(&id) else {
+                continue;
+            };
+            let touched = mem::take(&mut m.user_touched);
+            let (false, Some(expected)) = (m.parked, m.last_applied) else {
+                continue;
+            };
+            let Some(actual) = p.frame(id) else { continue };
+            // A different width is the user resizing, or the app enforcing its size
+            // limits. Either way the column adopts it, which converges.
+            if (actual.width - expected.width).abs() > TOLERANCE {
+                if let Some(strip) = self.strips.get_mut(&d) {
+                    strip.set_width_of(id, ColumnWidth::Pixels(actual.width));
+                }
+                marks.push(d);
+            }
+            // In a stack, a height the user dragged to becomes the window's
+            // share of the column. Only for the user's own resizes: an app
+            // holding a minimum height would otherwise push its neighbours.
+            if let Some(rows) = rows_height.filter(|_| touched)
+                && (actual.height - expected.height).abs() > TOLERANCE
+                && let Some(strip) = self.strips.get_mut(&d)
+                && strip.set_row_share_of(id, actual.height / rows)
+            {
+                marks.push(d);
+            }
+            // A window the user dragged away snaps back into its slot.
+            if touched && !actual.is_close_to(&expected, TOLERANCE) {
+                m.forget();
+                marks.push(d);
+            }
+        }
+        marks.into_iter().for_each(|d| {
+            self.mark_with(
+                d,
+                Pass {
+                    view: View::Reveal,
+                    motion: Motion::Jump,
+                },
+            );
+        });
+    }
+
+    // ---- window bookkeeping ----
+
+    /// First scan: keep the user's left-to-right order and widths.
+    fn discover<P: Platform>(&mut self, p: &mut P, existing: Existing) {
+        let s = self.config.layout_settings();
+        let mut by_display: HashMap<DisplayId, Vec<WindowInfo>> = HashMap::new();
+        for info in p.windows(Scope::All) {
+            if existing == Existing::Leave {
+                self.floating.insert(info.id);
+            } else if !self.windows.contains_key(&info.id)
+                && !self.config.is_floating_app(&info.app_name)
+            {
+                by_display
+                    .entry(self.display_for(&info.frame))
+                    .or_default()
+                    .push(info);
+            }
+        }
+        for (d, mut infos) in by_display {
+            let Some(area) = self.display(d).map(|d| d.area) else {
+                continue;
+            };
+            let vw = s.viewport_width(&area);
+            infos.sort_by(|a, b| a.frame.x.total_cmp(&b.frame.x));
+            let strip = self.strips.entry(d).or_default();
+            for info in infos {
+                strip.insert(
+                    info.id,
+                    ColumnWidth::Pixels(info.frame.width.min(vw)),
+                    Slot::End,
+                    Focus::Keep,
+                );
+                self.windows.insert(info.id, Managed::new(&info));
+            }
+        }
+        self.mark_all();
+    }
+
+    /// Brings the model in line with the OS: adds new windows, drops gone ones.
+    fn reconcile<P: Platform>(&mut self, p: &mut P, scope: Scope) {
+        let infos = p.windows(scope);
+        let listed: HashSet<WindowId> = infos.iter().map(|i| i.id).collect();
+        let missing: Vec<WindowId> = self
+            .windows
+            .iter()
+            .filter(|(id, m)| {
+                !listed.contains(id) && (scope == Scope::All || scope == Scope::App(m.app))
+            })
+            .map(|(&id, _)| id)
+            .collect();
+        missing.into_iter().for_each(|id| self.remove(id));
+        let frontmost = p.focused_window().map(|f| f.app);
+        // Several windows at once (back from another Space): keep their on-screen order.
+        let mut infos = infos;
+        infos.sort_by(|a, b| a.frame.x.total_cmp(&b.frame.x));
+        for info in infos {
+            if !self.windows.contains_key(&info.id)
+                && !self.floating.contains(&info.id)
+                && !self.config.is_floating_app(&info.app_name)
+            {
+                self.add(&info, frontmost);
+            }
+        }
+        if scope == Scope::All {
+            self.floating.retain(|id| listed.contains(id));
+        }
+    }
+
+    /// A window that was here before goes back to its old place; a new one opens
+    /// where `new-window` says, on the active display.
+    fn add(&mut self, info: &WindowInfo, frontmost: Option<AppId>) {
+        let focus = if frontmost == Some(info.app) {
+            Focus::Take
+        } else {
+            Focus::Keep
+        };
+        let before = self
+            .remembered
+            .iter()
+            .position(|r| r.window == info.id)
+            .and_then(|i| self.remembered.remove(i))
+            .filter(|r| self.display(r.display).is_some());
+        let d = before
+            .map(|r| r.display)
+            .or(self.current_display())
+            .unwrap_or_else(|| self.display_for(&info.frame));
+        let strip = self.strips.entry(d).or_default();
+        match before {
+            Some(r) => {
+                let stacked = r
+                    .stacked_with
+                    .is_some_and(|anchor| strip.stack_onto(info.id, anchor, focus));
+                if !stacked {
+                    let index = r
+                        .left
+                        .and_then(|left| strip.location(left))
+                        .map_or(r.index, |(c, _)| c + 1);
+                    strip.insert(info.id, r.width, Slot::At(index), focus);
+                }
+            }
+            None => {
+                let share = self
+                    .config
+                    .rule_for(&info.app_name)
+                    .and_then(|r| r.width)
+                    .unwrap_or(self.config.default_width);
+                strip.insert(
+                    info.id,
+                    ColumnWidth::Fraction(share),
+                    self.config.new_window,
+                    focus,
+                );
+            }
+        }
+        self.windows.insert(info.id, Managed::new(info));
+        if focus == Focus::Take {
+            self.active_display = Some(d);
+        }
+        self.mark(d, View::Reveal);
+        let brought = self
+            .bring_pending
+            .take_if(|b| before.is_none() && b.app.eq_ignore_ascii_case(&info.app_name));
+        if let Some(b) = brought {
+            self.bring_beside(b.anchor, info.id);
+        }
+    }
+
+    fn remove(&mut self, id: WindowId) {
+        let display = self.display_of(id);
+        self.windows.remove(&id);
+        self.verify.remove(&id);
+        self.tracks.retain(|t| t.window != id);
+        if let Some(d) = display {
+            if let Some(strip) = self.strips.get_mut(&d) {
+                if let Some(place) = Remembered::of(strip, d, id) {
+                    self.remembered.retain(|r| r.window != id);
+                    self.remembered.push_back(place);
+                    if self.remembered.len() > REMEMBERED {
+                        self.remembered.pop_front();
+                    }
+                }
+                strip.remove(id);
+            }
+            self.mark(d, View::Reveal);
+        }
+    }
+
+    /// Follows OS focus (clicks, app switcher) by scrolling to the focused window.
+    fn follow_focus<P: Platform>(&mut self, p: &mut P, now: Instant) {
+        let Some(focused) = p.focused_window() else {
+            return;
+        };
+        let id = focused.window;
+        if !self.windows.contains_key(&id) && !self.floating.contains(&id) {
+            self.reconcile(p, Scope::App(focused.app));
+        }
+        if let Some((pending, deadline)) = self.pending_focus {
+            if now < deadline && pending != id {
+                return;
+            }
+            self.pending_focus = None;
+        }
+        let Some(d) = self.display_of(id) else { return };
+        self.active_display = Some(d);
+        if let Some(strip) = self.strips.get_mut(&d)
+            && strip.focused_window() != Some(id)
+        {
+            strip.focus(id);
+            self.mark(d, View::Reveal);
+        }
+    }
+
+    // ---- displays ----
+
+    fn refresh_displays<P: Platform>(&mut self, p: &mut P) {
+        let current = p.displays();
+        let fallback = current.first().map(|d| d.id);
+        let vanished: Vec<DisplayId> = self
+            .strips
+            .keys()
+            .copied()
+            .filter(|id| !current.iter().any(|d| d.id == *id))
+            .collect();
+        // Columns from a display that went away move to the primary display.
+        for id in vanished {
+            if let (Some(strip), Some(to)) = (self.strips.remove(&id), fallback) {
+                self.strips
+                    .entry(to)
+                    .or_default()
+                    .append_columns(strip.columns().iter().cloned());
+            }
+        }
+        current
+            .iter()
+            .for_each(|d| _ = self.strips.entry(d.id).or_default());
+        if self
+            .active_display
+            .is_none_or(|a| !current.iter().any(|d| d.id == a))
+        {
+            self.active_display = fallback;
+        }
+        self.displays = current;
+        self.windows.values_mut().for_each(Managed::forget);
+        self.mark_all();
+    }
+
+    fn display(&self, id: DisplayId) -> Option<&Display> {
+        self.displays.iter().find(|d| d.id == id)
+    }
+
+    fn current_display(&self) -> Option<DisplayId> {
+        self.active_display
+            .filter(|a| self.strips.contains_key(a))
+            .or_else(|| self.displays.first().map(|d| d.id))
+    }
+
+    fn display_of(&self, id: WindowId) -> Option<DisplayId> {
+        self.strips
+            .iter()
+            .find(|(_, s)| s.contains(id))
+            .map(|(&d, _)| d)
+    }
+
+    /// The display holding a frame's centre, else the nearest one.
+    fn display_for(&self, frame: &Rect) -> DisplayId {
+        let c = frame.center();
+        self.displays
+            .iter()
+            .find(|d| d.frame.contains(c))
+            .or_else(|| {
+                self.displays
+                    .iter()
+                    .min_by(|a, b| a.frame.distance_to(c).total_cmp(&b.frame.distance_to(c)))
+            })
+            .map(|d| d.id)
+            .or(self.current_display())
+            .unwrap_or(DisplayId(0))
+    }
+
+    // ---- layout ----
+
+    fn mark(&mut self, d: DisplayId, view: View) {
+        self.mark_with(
+            d,
+            Pass {
+                view,
+                motion: Motion::Animate,
+            },
+        );
+    }
+
+    /// Queues a layout pass. Merged passes reveal if either does, and jump if
+    /// either does.
+    fn mark_with(&mut self, d: DisplayId, pass: Pass) {
+        let entry = self.dirty.entry(d).or_insert(pass);
+        if pass.view == View::Reveal {
+            entry.view = View::Reveal;
+        }
+        if pass.motion == Motion::Jump {
+            entry.motion = Motion::Jump;
+        }
+    }
+
+    /// Lays out every display at once, without animation (start, new displays, config).
+    fn mark_all(&mut self) {
+        let ids: Vec<DisplayId> = self.displays.iter().map(|d| d.id).collect();
+        ids.into_iter().for_each(|d| {
+            self.mark_with(
+                d,
+                Pass {
+                    view: View::Reveal,
+                    motion: Motion::Jump,
+                },
+            );
+        });
+    }
+
+    /// The windows of one display whose target changed; unchanged windows are
+    /// skipped, so a scroll only moves what actually shifts.
+    fn layout(&mut self, d: DisplayId, view: View) -> Vec<Change> {
+        let Some(display) = self.display(d).copied() else {
+            return Vec::new();
+        };
+        let s = self.config.layout_settings();
+        let Some(strip) = self.strips.get_mut(&d) else {
+            return Vec::new();
+        };
+        if view == View::Reveal {
+            strip.reveal(&display.area, &s);
+        }
+        let mut changes = Vec::new();
+        for pl in strip.placements(&display.area, &s) {
+            let Some(m) = self.windows.get_mut(&pl.window) else {
+                continue;
+            };
+            let target = if pl.visible {
+                pl.frame
+            } else {
+                parking_spot(&self.displays, &display, pl.frame)
+            };
+            let was_parked = mem::replace(&mut m.parked, !pl.visible);
+            let previous_slot = m.slot.replace(pl.frame);
+            if m.last_applied == Some(target) {
+                continue;
+            }
+            m.last_applied = Some(target);
+            changes.push(Change {
+                window: pl.window,
+                display: d,
+                // A parked window slides in from its old place on the strip.
+                from: if was_parked { previous_slot } else { m.shown },
+                slot: pl.frame,
+                end: target,
+            });
+        }
+        changes
+    }
+
+    /// The move that puts a window at `frame`, if it isn't there already.
+    fn show(&mut self, window: WindowId, frame: Rect) -> Option<WindowMove> {
+        let m = self.windows.get_mut(&window)?;
+        if m.shown == Some(frame) {
+            return None;
+        }
+        let resize = match m.shown {
+            Some(shown) if shown.size() == frame.size() => Resize::Keep,
+            _ => Resize::Apply,
+        };
+        m.shown = Some(frame);
+        Some(WindowMove {
+            window,
+            frame,
+            resize,
+        })
+    }
+
+    /// Moves every sliding window one frame along its track (ease-out), parking
+    /// it while it is wholly off screen; finished tracks settle at their end.
+    fn step_animation<P: Platform>(&mut self, p: &mut P, now: Instant) {
+        let duration = f64::from(self.config.animation_ms.max(1)) / 1000.0;
+        let mut moves = Vec::new();
+        let mut running = Vec::new();
+        for track in mem::take(&mut self.tracks) {
+            let t = now.saturating_duration_since(track.start).as_secs_f64() / duration;
+            let frame = if t >= 1.0 {
+                track.end
+            } else {
+                running.push(track);
+                let e = 1.0 - (1.0 - t.max(0.0)).powi(3);
+                let (from, to) = (track.from, track.to);
+                let f = Rect::new(
+                    from.x + (to.x - from.x) * e,
+                    from.y + (to.y - from.y) * e,
+                    to.width,
+                    to.height,
+                )
+                .rounded();
+                match self.display(track.display) {
+                    Some(display) if !f.intersects(&display.area) => {
+                        parking_spot(&self.displays, display, f)
+                    }
+                    _ => f,
+                }
+            };
+            moves.extend(self.show(track.window, frame));
+        }
+        self.next_frame = (!running.is_empty()).then_some(now + FRAME);
+        self.tracks = running;
+        if !moves.is_empty() {
+            p.set_frames(&moves);
+        }
+    }
+}
+
+impl Managed {
+    /// Forgets where we put the window, so the next layout moves it for sure.
+    fn forget(&mut self) {
+        self.last_applied = None;
+        self.shown = None;
+    }
+
+    fn new(info: &WindowInfo) -> Self {
+        Self {
+            app: info.app,
+            app_name: info.app_name.clone(),
+            app_label: info.app_label.clone(),
+            last_applied: None,
+            shown: None,
+            slot: None,
+            parked: false,
+            user_touched: false,
+        }
+    }
+}
+
+/// macOS won't let a window leave the screen entirely, and other platforms have
+/// their own quirks, so a column outside the viewport parks its windows in a bottom
+/// corner with one pixel showing: a corner that no other display touches.
+fn parking_spot(displays: &[Display], display: &Display, frame: Rect) -> Rect {
+    let screen = display.frame;
+    let corners = [
+        Point::new(screen.max_x() - 1.0, screen.max_y() - 1.0),
+        Point::new(screen.x - frame.width + 1.0, screen.max_y() - 1.0),
+    ];
+    let clear = |p: &Point| {
+        let spot = Rect::new(p.x, p.y, frame.width, frame.height);
+        !displays
+            .iter()
+            .any(|d| d.id != display.id && d.frame.intersects(&spot))
+    };
+    let corner = corners.iter().find(|p| clear(p)).unwrap_or(&corners[0]);
+    Rect::new(corner.x, corner.y, frame.width, frame.height)
+}
