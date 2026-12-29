@@ -9,12 +9,12 @@ use std::time::{Duration, Instant};
 
 use spool_core::{
     Command, Config, Engine, Event, Key, KeyCombo, Modifiers, Platform, Rect, Resize, Scope,
-    Status, WindowId, WindowMove,
+    Status, WindowId, WindowKind, WindowMove,
 };
 
 use crate::config_file;
-use crate::minimap::{MapMode, Minimap};
-use crate::ui::{self, Anchor, Overlay, Tray};
+use crate::minimap::{MapMode, Minimap, Rgb};
+use crate::ui::{self, Anchor, FOCUS_BORDER_WIDTH, FocusBorder, Overlay, Tray};
 
 /// How long the map stays up after moving around.
 const GLANCE_FOR: Duration = Duration::from_millis(1200);
@@ -89,6 +89,9 @@ pub trait Backend: Platform {
     /// as [`Input::Pick`]; [`Minimap::hit`] finds its window.
     fn show_map(&mut self, map: &Minimap);
     fn hide_map(&mut self);
+    /// Draws the border around the active window where it is now, or takes
+    /// it away (`None`). Called only when it changes.
+    fn set_focus_border(&mut self, _border: Option<FocusBorder>) {}
     /// Brings an app forward, opening it if it isn't running. `false` where the
     /// platform can't (then the user is told there's no window to jump to).
     fn open_app(&mut self, _app: &str) -> bool {
@@ -172,6 +175,7 @@ pub struct App<B: Backend> {
     /// The overview: how it's up, until when, and what was last drawn.
     map: Option<(MapMode, Instant)>,
     drawn_map: Option<Minimap>,
+    drawn_border: Option<FocusBorder>,
     escape: EscapeKey,
     tray: Option<Tray>,
     first_run: FirstRun,
@@ -192,6 +196,7 @@ impl<B: Backend> App<B> {
             overlay: None,
             map: None,
             drawn_map: None,
+            drawn_border: None,
             escape: EscapeKey::Free,
             tray: None,
             first_run: setup.first_run,
@@ -269,6 +274,7 @@ impl<B: Backend> App<B> {
         if self.health == Health::Fine {
             self.backend.hide_overlay();
             self.backend.hide_map();
+            self.backend.set_focus_border(None);
             self.engine.restore(&mut self.backend);
         }
         tracing::info!("windows restored; bye");
@@ -380,6 +386,7 @@ impl<B: Backend> App<B> {
             self.map = Some((MapMode::Glance, now + GLANCE_FOR));
         }
         self.draw_map(now);
+        self.draw_focus_border();
         self.sync_escape();
         let tray = Tray::new(&status, &self.problems.all());
         if self.tray.as_ref() != Some(&tray) {
@@ -465,6 +472,25 @@ impl<B: Backend> App<B> {
             None => self.backend.hide_map(),
         }
         self.drawn_map = map;
+    }
+
+    fn draw_focus_border(&mut self) {
+        let config = self.engine.config();
+        let [r, g, b] = config.focus_border_color;
+        let border = config
+            .focus_border
+            .then(|| self.engine.focus_frame())
+            .flatten()
+            .map(|(window, frame)| FocusBorder {
+                window,
+                frame,
+                color: Rgb(r, g, b),
+                width: FOCUS_BORDER_WIDTH,
+            });
+        if border != self.drawn_border {
+            self.backend.set_focus_border(border);
+            self.drawn_border = border;
+        }
     }
 
     fn show(&mut self, showing: Showing, text: String, anchor: Anchor, until: Instant) {
@@ -665,9 +691,13 @@ pub fn describe(p: &mut impl Platform) -> String {
     windows.sort_by(|a, b| a.frame.x.total_cmp(&b.frame.x));
     for w in windows {
         let mark = if Some(w.id) == focused { "*" } else { " " };
+        let floats = match w.kind {
+            WindowKind::Normal => "",
+            WindowKind::Dialog => "  floats (dialog)",
+        };
         _ = writeln!(
             out,
-            "{mark} window {:>10}  {:<18} {:<36} {}x{} at ({}, {})",
+            "{mark} window {:>10}  {:<18} {:<36} {}x{} at ({}, {}){floats}",
             w.id.0, w.app_label, w.app_name, w.frame.width, w.frame.height, w.frame.x, w.frame.y
         );
     }
@@ -677,7 +707,9 @@ pub fn describe(p: &mut impl Platform) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use spool_core::{AppId, Display, DisplayId, FocusedWindow, Point, WindowId, WindowInfo};
+    use spool_core::{
+        AppId, Display, DisplayId, FocusedWindow, Point, WindowId, WindowInfo, WindowKind,
+    };
 
     #[test]
     fn bursts_collapse_to_one_event_each_and_scrolls_add_up() {
@@ -731,6 +763,7 @@ mod tests {
                     app_name: String::new(),
                     app_label: String::new(),
                     frame,
+                    kind: WindowKind::Normal,
                 })
                 .collect()
         }

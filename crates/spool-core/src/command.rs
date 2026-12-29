@@ -80,6 +80,8 @@ pub enum Command {
     FocusPrevious,
     /// Bring the window focused before this one beside it, half and half.
     BringPrevious,
+    /// Arrange open windows as the config's `[[layout]]` says.
+    ApplyLayout,
     MoveLeft,
     MoveRight,
     MoveUp,
@@ -119,7 +121,7 @@ pub enum Command {
 }
 
 /// Commands with a fixed name, in the order help texts list them.
-const NAMED: [(Command, &str, &str); 32] = [
+const NAMED: [(Command, &str, &str); 33] = [
     (
         Command::FocusLeft,
         "focus-left",
@@ -143,6 +145,11 @@ const NAMED: [(Command, &str, &str); 32] = [
         Command::BringPrevious,
         "bring-previous",
         "bring the previous window beside this one",
+    ),
+    (
+        Command::ApplyLayout,
+        "apply-layout",
+        "arrange windows as in the config's layout",
     ),
     (Command::MoveLeft, "move-left", "move the column left"),
     (Command::MoveRight, "move-right", "move the column right"),
@@ -289,6 +296,7 @@ impl Command {
             | Command::ConsumeIntoLeft
             | Command::Expel
             | Command::BringPrevious
+            | Command::ApplyLayout
             | Command::MoveToNextDisplay => Section::Arrange,
             Command::GrowWidth
             | Command::ShrinkWidth

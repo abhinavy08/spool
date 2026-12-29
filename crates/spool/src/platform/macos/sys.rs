@@ -139,6 +139,8 @@ unsafe extern "C" {
     pub fn CFBooleanGetTypeID() -> CFTypeID;
     pub fn CFStringGetTypeID() -> CFTypeID;
     pub fn CFNumberGetTypeID() -> CFTypeID;
+    pub fn CFDictionaryGetTypeID() -> CFTypeID;
+    pub fn CFDictionaryGetValue(dict: CFTypeRef, key: CFTypeRef) -> CFTypeRef;
 
     pub fn CFArrayCreate(
         alloc: CFTypeRef,

@@ -8,7 +8,9 @@ use windows::Win32::Foundation::CloseHandle;
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
-use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_SZ, RegGetValueW};
+use windows::Win32::System::Registry::{
+    HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::GetKeyboardLayout;
 use windows::core::w;
 
@@ -32,6 +34,7 @@ const LANG_EN_US: usize = 0x0409;
 
 pub fn doctor(config: &Config, running: bool) -> Result<Vec<Check>, Report<PlatformError>> {
     let mut checks = vec![snap_check()];
+    checks.extend(focus_border_check(config));
     checks.extend(other_window_tools());
     if let Some(check) = altgr_check(config) {
         checks.push(check);
@@ -77,6 +80,38 @@ fn snap_check() -> Check {
     } else {
         Check::ok("Windows Snap is off")
     }
+}
+
+/// Windows 11 (build 22000 and later) can colour a window's border, which is
+/// how the active window's border is drawn here.
+fn focus_border_check(config: &Config) -> Option<Check> {
+    if !config.focus_border {
+        return None;
+    }
+    let mut value = [0u16; 16];
+    let mut size = u32::try_from(size_of_val(&value)).unwrap_or(0);
+    // SAFETY: `value` and `size` describe a buffer that outlives the call.
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            w!("SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion"),
+            w!("CurrentBuildNumber"),
+            RRF_RT_REG_SZ,
+            None,
+            Some(value.as_mut_ptr().cast()),
+            Some(&mut size),
+        )
+    };
+    let text = String::from_utf16_lossy(&value);
+    let build: u32 = text.trim_end_matches('\0').parse().ok()?;
+    Some(if status.is_ok() && build < 22000 {
+        Check::warn(
+            "the active-window border needs Windows 11; this Windows can't colour window borders",
+            "nothing to do: everything else works; set `focus-border = false` to drop this note",
+        )
+    } else {
+        Check::ok("the active window gets a coloured border")
+    })
 }
 
 fn running_executables() -> Vec<String> {

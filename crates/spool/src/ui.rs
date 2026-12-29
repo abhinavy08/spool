@@ -1,7 +1,9 @@
 //! What Spool shows besides windows: a text overlay (shortcuts, warnings) and the menu bar / tray menu. Plain data here; each backend draws
 //! it natively.
 
-use spool_core::{Command, Config, Key, KeyCombo, Modifiers, Rect, Section, Status};
+use spool_core::{Command, Config, Key, KeyCombo, Modifiers, Rect, Section, Status, WindowId};
+
+use crate::minimap::Rgb;
 
 /// Where on the screen an overlay sits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -19,6 +21,21 @@ pub struct Overlay {
     /// The display it appears on, in global top-left coordinates.
     pub screen: Rect,
 }
+
+/// A coloured frame around the active window, drawn in the gap just outside
+/// it so it covers nothing, and never taking clicks.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FocusBorder {
+    pub window: WindowId,
+    /// The window's frame, in global top-left coordinates.
+    pub frame: Rect,
+    pub color: Rgb,
+    /// Line width, in points.
+    pub width: f64,
+}
+
+/// How thick [`FocusBorder`] lines are: inside the default 8pt gap.
+pub const FOCUS_BORDER_WIDTH: f64 = 3.0;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum MenuEntry {

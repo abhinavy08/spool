@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use objc2::MainThreadMarker;
 use objc2_app_kit::{
@@ -9,12 +9,12 @@ use objc2_app_kit::{
 };
 use objc2_foundation::{NSNumber, NSString};
 use spool_core::{
-    AppId, Display, DisplayId, Event, FocusedWindow, KeyCombo, Modifiers, Platform, Rect, Resize,
-    Scope, WindowId, WindowInfo, WindowMove,
+    Animation, AppId, Display, DisplayId, Event, FocusedWindow, KeyCombo, Modifiers, Platform,
+    Rect, Resize, Scope, WindowId, WindowInfo, WindowKind, WindowMove,
 };
 
 use super::cf::{self, Element, Observer};
-use super::chrome::{MapPanel, MenuBar, OverlayPanel};
+use super::chrome::{BorderPanel, MapPanel, MenuBar, OverlayPanel};
 use super::input::{HotKeys, ScrollTap};
 use super::sys::{
     CGEventSourceButtonState, Pid, kAXErrorCannotComplete, kCGEventSourceStateCombinedSessionState,
@@ -22,7 +22,7 @@ use super::sys::{
 use super::{AxNote, Inbox, Raw, WorkspaceNote, schedule};
 use crate::app::{Backend, Input, ScrollUnavailable};
 use crate::minimap::Minimap;
-use crate::ui::{Overlay, Tray};
+use crate::ui::{FocusBorder, Overlay, Tray};
 
 struct CachedWindow {
     element: Element,
@@ -53,6 +53,11 @@ pub struct MacBackend {
     overlay: Option<OverlayPanel>,
     /// The overview, and what it shows (to find the window under a click).
     map: Option<(MapPanel, Minimap)>,
+    /// Made on first use.
+    border: Option<BorderPanel>,
+    /// While windows slide: apps whose enhanced UI Spool turned off, to turn
+    /// back on when the slide ends.
+    enhanced_held: Option<HashSet<Pid>>,
 }
 
 impl MacBackend {
@@ -69,6 +74,8 @@ impl MacBackend {
             menu_bar: None,
             overlay: None,
             map: None,
+            border: None,
+            enhanced_held: None,
         }
     }
 
@@ -301,12 +308,29 @@ impl Platform for MacBackend {
                     );
                 }
                 if self.windows.get(&id).is_some_and(|w| w.resizable) {
+                    let layer = cf::window_layer(id);
+                    let dialog =
+                        snapshot.looks_like_dialog() || layer.is_some_and(|layer| layer != 0);
+                    tracing::debug!(
+                        window = id.0,
+                        app = %app.name,
+                        ?layer,
+                        modal = snapshot.modal,
+                        title_buttons = snapshot.has_title_buttons,
+                        dialog,
+                        "window kind"
+                    );
                     out.push(WindowInfo {
                         id,
                         app: AppId(pid_u64(app.pid)),
                         app_name: app.name.clone(),
                         app_label: app.label.clone(),
                         frame,
+                        kind: if dialog {
+                            WindowKind::Dialog
+                        } else {
+                            WindowKind::Normal
+                        },
                     });
                 }
             }
@@ -334,30 +358,70 @@ impl Platform for MacBackend {
         self.windows.get(&window)?.element.frame()
     }
 
+    /// Each app answers its own moves, so apps are moved at the same time,
+    /// one thread each: a frame costs the slowest app, not the sum of all.
     fn set_frames(&mut self, moves: &[WindowMove]) {
-        let mut by_app: HashMap<Pid, Vec<(&Element, &WindowMove)>> = HashMap::new();
+        let began = Instant::now();
+        let mut by_app: HashMap<Pid, Vec<(Shared<'_>, &WindowMove)>> = HashMap::new();
         for m in moves {
             if let Some(w) = self.windows.get(&m.window) {
-                by_app.entry(w.pid).or_default().push((&w.element, m));
+                by_app
+                    .entry(w.pid)
+                    .or_default()
+                    .push((Shared(&w.element), m));
             }
         }
-        for (pid, items) in by_app {
-            let apply = || {
-                for (element, m) in &items {
-                    let f = m.frame;
-                    if m.resize == Resize::Apply {
-                        // Size, move, size again: moving into a smaller spot can clamp the first size.
-                        element.set_size(f.width, f.height);
-                        element.set_position(f.x, f.y);
-                        element.set_size(f.width, f.height);
-                    } else {
-                        element.set_position(f.x, f.y);
+        let held = self.enhanced_held.as_ref();
+        let jobs: Vec<MoveJob<'_>> = by_app
+            .into_iter()
+            .map(|(pid, items)| MoveJob {
+                pid,
+                app: self.apps.get(&pid).map(Shared),
+                enhanced: match held {
+                    None => Enhanced::ToggleAround,
+                    Some(pids) if pids.contains(&pid) => Enhanced::AlreadyOff,
+                    Some(_) => Enhanced::TurnOff,
+                },
+                items,
+            })
+            .collect();
+        let apps = jobs.len();
+        let turned_off: Vec<Pid> = if apps <= 1 {
+            jobs.into_iter().filter_map(MoveJob::run).collect()
+        } else {
+            std::thread::scope(|scope| {
+                let workers: Vec<_> = jobs
+                    .into_iter()
+                    .map(|job| scope.spawn(move || job.run()))
+                    .collect();
+                workers
+                    .into_iter()
+                    .filter_map(|w| w.join().ok().flatten())
+                    .collect()
+            })
+        };
+        if let Some(held) = &mut self.enhanced_held {
+            held.extend(turned_off);
+        }
+        tracing::trace!(
+            windows = moves.len(),
+            apps,
+            ms = began.elapsed().as_secs_f64() * 1000.0,
+            "moved"
+        );
+    }
+
+    /// While windows slide, apps that had Chromium's "enhanced UI" on keep it
+    /// off for the whole slide (it makes every move slow), then get it back.
+    fn animation(&mut self, state: Animation) {
+        match state {
+            Animation::Running => self.enhanced_held = Some(HashSet::new()),
+            Animation::Stopped => {
+                for pid in self.enhanced_held.take().into_iter().flatten() {
+                    if let Some(app) = self.apps.get(&pid) {
+                        app.set_bool(cf::ENHANCED_UI, true);
                     }
                 }
-            };
-            match self.apps.get(&pid) {
-                Some(app) => cf::with_enhanced_ui_off(app, apply),
-                None => apply(),
             }
         }
     }
@@ -468,6 +532,20 @@ impl Backend for MacBackend {
         }
     }
 
+    fn set_focus_border(&mut self, border: Option<FocusBorder>) {
+        match border {
+            Some(border) => self
+                .border
+                .get_or_insert_with(|| BorderPanel::new(self.mtm))
+                .show(&border),
+            None => {
+                if let Some(panel) = &self.border {
+                    panel.hide();
+                }
+            }
+        }
+    }
+
     fn set_tray(&mut self, tray: &Tray) {
         let (mtm, inbox) = (self.mtm, self.inbox.clone());
         self.menu_bar
@@ -479,4 +557,75 @@ impl Backend for MacBackend {
 /// pids are positive; a negative one (never handed out) maps to 0.
 fn pid_u64(pid: Pid) -> u64 {
     u64::try_from(pid).unwrap_or(0)
+}
+
+/// An AX element lent to a worker thread for one batch of moves.
+struct Shared<'a>(&'a Element);
+
+// SAFETY: AX calls are messages to the target app and may come from any
+// thread (other macOS window managers talk to each app on its own thread),
+// and CoreFoundation's retain/release are thread-safe. The element is only
+// borrowed, neither dropped nor changed on the worker, and `thread::scope`
+// joins every worker before `set_frames` returns, while the borrow is alive.
+unsafe impl Send for Shared<'_> {}
+
+/// What to do about an app's `AXEnhancedUserInterface` around its moves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Enhanced {
+    /// Not sliding: turn it off for these moves and back on after.
+    ToggleAround,
+    /// Sliding, first frame for this app: turn it off and leave it off.
+    TurnOff,
+    /// Sliding, and already off since an earlier frame.
+    AlreadyOff,
+}
+
+/// One app's share of a batch of moves.
+struct MoveJob<'a> {
+    pid: Pid,
+    app: Option<Shared<'a>>,
+    enhanced: Enhanced,
+    items: Vec<(Shared<'a>, &'a WindowMove)>,
+}
+
+impl MoveJob<'_> {
+    /// Moves the app's windows; returns its pid if it turned enhanced UI off
+    /// for the rest of a slide.
+    fn run(self) -> Option<Pid> {
+        let move_all = || {
+            for (Shared(element), m) in &self.items {
+                let f = m.frame;
+                if m.resize == Resize::Apply {
+                    // Size, move, size again: moving into a smaller spot can clamp the first size.
+                    element.set_size(f.width, f.height);
+                    element.set_position(f.x, f.y);
+                    element.set_size(f.width, f.height);
+                } else {
+                    element.set_position(f.x, f.y);
+                }
+            }
+        };
+        let Some(Shared(app)) = self.app else {
+            move_all();
+            return None;
+        };
+        match self.enhanced {
+            Enhanced::ToggleAround => {
+                cf::with_enhanced_ui_off(app, move_all);
+                None
+            }
+            Enhanced::AlreadyOff => {
+                move_all();
+                None
+            }
+            Enhanced::TurnOff => {
+                let on = app.bool(cf::ENHANCED_UI) == Some(true);
+                if on {
+                    app.set_bool(cf::ENHANCED_UI, false);
+                }
+                move_all();
+                on.then_some(self.pid)
+            }
+        }
+    }
 }

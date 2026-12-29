@@ -33,10 +33,10 @@ mod layout;
 mod strip;
 
 pub use command::{ColumnNumber, Command, Section};
-pub use config::{AppRule, Config, ConfigError, DEFAULT_CONFIG};
+pub use config::{AppRule, Config, ConfigError, DEFAULT_CONFIG, LayoutColumn};
 pub use engine::{
-    Engine, Event, FocusedWindow, Overview, OverviewColumn, OverviewWindow, Platform, Resize,
-    Scope, Status, WindowInfo, WindowMove,
+    Animation, Engine, Event, FocusedWindow, Overview, OverviewColumn, OverviewWindow, Platform,
+    Resize, Scope, Status, WindowInfo, WindowKind, WindowMove,
 };
 pub use geometry::{AppId, Display, DisplayId, Point, Rect, Size, WindowId};
 pub use keys::{Key, KeyCombo, Modifiers};

@@ -91,6 +91,36 @@ impl Cf {
         }
     }
 
+    /// Whether this is an AX element (a missing AX attribute comes back as an
+    /// AXValue holding an error instead).
+    pub fn is_element(&self) -> bool {
+        // SAFETY: a type id query on a live object.
+        self.has_type(unsafe { AXUIElementGetTypeID() })
+    }
+
+    /// The value of an integer CFNumber.
+    pub fn to_i64(&self) -> Option<i64> {
+        let mut out: i64 = 0;
+        // SAFETY: type checked; `out` is a live i64, the size kCFNumberSInt64Type writes.
+        unsafe {
+            (self.has_type(CFNumberGetTypeID())
+                && CFNumberGetValue(self.as_ptr(), kCFNumberSInt64Type, (&raw mut out).cast()) != 0)
+                .then_some(out)
+        }
+    }
+
+    /// A CFDictionary's value for `key`, retained (None for a missing key or a
+    /// non-dictionary).
+    pub fn dict_value(&self, key: &Cf) -> Option<Cf> {
+        // SAFETY: type checked; the value is Get-rule borrowed and retained here.
+        unsafe {
+            if !self.has_type(CFDictionaryGetTypeID()) {
+                return None;
+            }
+            Cf::retained(CFDictionaryGetValue(self.as_ptr(), key.as_ptr()))
+        }
+    }
+
     /// The items of a CFArray (empty for anything else), each retained.
     pub fn array_items(&self) -> Vec<Cf> {
         // SAFETY: type checked; indices are within CFArrayGetCount; items are Get-rule borrowed.
@@ -140,10 +170,20 @@ pub struct WindowSnapshot {
     pub minimized: bool,
     pub fullscreen: bool,
     pub frame: Option<Rect>,
+    /// Blocks its app until answered.
+    pub modal: bool,
+    /// Has any of the close, minimise, zoom or full-screen buttons.
+    pub has_title_buttons: bool,
 }
 
 impl WindowSnapshot {
     /// A normal window, as opposed to a panel, sheet, minimised or full-screen one.
+    /// A dialog-like window: modal, or with no title-bar buttons at all
+    /// (sheets, pickers and panels drawn without a standard title bar).
+    pub fn looks_like_dialog(&self) -> bool {
+        self.modal || !self.has_title_buttons
+    }
+
     pub fn is_tileable(&self) -> bool {
         self.role.as_deref() == Some("AXWindow")
             && self.subrole.as_deref() == Some("AXStandardWindow")
@@ -240,6 +280,11 @@ impl Element {
             "AXFullScreen",
             "AXPosition",
             "AXSize",
+            "AXModal",
+            "AXCloseButton",
+            "AXMinimizeButton",
+            "AXZoomButton",
+            "AXFullScreenButton",
         ];
         let empty = WindowSnapshot {
             role: None,
@@ -247,6 +292,8 @@ impl Element {
             minimized: false,
             fullscreen: false,
             frame: None,
+            modal: false,
+            has_title_buttons: true,
         };
         let Some(cfs) = names
             .iter()
@@ -288,6 +335,11 @@ impl Element {
             minimized: v.get(2).and_then(Cf::to_bool).unwrap_or(false),
             fullscreen: v.get(3).and_then(Cf::to_bool).unwrap_or(false),
             frame,
+            modal: v.get(6).and_then(Cf::to_bool).unwrap_or(false),
+            // A missing attribute comes back as an AXValue holding an error.
+            has_title_buttons: v
+                .get(7..=10)
+                .is_some_and(|buttons| buttons.iter().any(Cf::is_element)),
         }
     }
 
@@ -381,15 +433,19 @@ fn ax_size(value: &Cf) -> Option<CGSize> {
 /// Apps with AXEnhancedUserInterface on (VoiceOver and some tools set it) animate
 /// every frame change and drop rapid ones. Turn it off while we move their windows.
 pub fn with_enhanced_ui_off(app: &Element, body: impl FnOnce()) {
-    let enhanced = app.bool("AXEnhancedUserInterface") == Some(true);
+    let enhanced = app.bool(ENHANCED_UI) == Some(true);
     if enhanced {
-        app.set_bool("AXEnhancedUserInterface", false);
+        app.set_bool(ENHANCED_UI, false);
     }
     body();
     if enhanced {
-        app.set_bool("AXEnhancedUserInterface", true);
+        app.set_bool(ENHANCED_UI, true);
     }
 }
+
+/// Chromium and Electron apps turn this on for assistive apps; while it's on,
+/// moving their windows is slow and can animate on its own.
+pub const ENHANCED_UI: &str = "AXEnhancedUserInterface";
 
 /// Asks the user to grant the Accessibility permission if missing.
 pub fn is_trusted(prompt: bool) -> bool {
@@ -531,4 +587,21 @@ unsafe extern "C" fn observer_callback(
             element,
         });
     }
+}
+
+/// The window's WindowServer level: 0 for ordinary windows, above 0 for
+/// always-on-top ones (picture-in-picture, floating panels, HUDs).
+pub fn window_layer(window: WindowId) -> Option<i64> {
+    let id = u32::try_from(window.0).ok()?;
+    // SAFETY: a plain query; the result is a +1 CFArray (or null) holding one
+    // dictionary per window, here at most the one asked for.
+    let list = unsafe {
+        Cf::owned(CGWindowListCopyWindowInfo(
+            kCGWindowListOptionIncludingWindow,
+            id,
+        ))
+    }?;
+    // The value of the kCGWindowLayer constant is its own name.
+    let key = Cf::string("kCGWindowLayer")?;
+    list.array_items().first()?.dict_value(&key)?.to_i64()
 }

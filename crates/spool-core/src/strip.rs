@@ -393,6 +393,35 @@ impl Strip {
         true
     }
 
+    /// Puts these columns first, left to right, taking their windows out of
+    /// wherever they were. Everything else keeps its order after them, and
+    /// the focused window stays focused.
+    pub fn arrange(&mut self, plan: Vec<(Vec<WindowId>, ColumnWidth)>) {
+        let focused = self.focused_window();
+        let plan: Vec<(Vec<WindowId>, ColumnWidth)> = plan
+            .into_iter()
+            .map(|(windows, width)| {
+                let here: Vec<WindowId> =
+                    windows.into_iter().filter(|&w| self.contains(w)).collect();
+                (here, width)
+            })
+            .filter(|(windows, _)| !windows.is_empty())
+            .collect();
+        plan.iter()
+            .flat_map(|(windows, _)| windows)
+            .for_each(|&w| _ = self.remove(w));
+        let rest = std::mem::take(&mut self.columns);
+        self.columns = plan
+            .into_iter()
+            .map(|(windows, width)| Column::new(windows, width))
+            .chain(rest)
+            .collect();
+        self.focused = self.focused.min(self.columns.len().saturating_sub(1));
+        if let Some(window) = focused {
+            self.focus(window);
+        }
+    }
+
     // ---- height ----
 
     /// Grows (or, negative, shrinks) the focused window's share of its

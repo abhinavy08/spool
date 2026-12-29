@@ -26,7 +26,7 @@ use spool_core::{Command, Point, Rect};
 use super::{Inbox, Raw};
 use crate::icon;
 use crate::minimap::{MapMode, Minimap, PANEL, Rgb, VIEW_FRAME};
-use crate::ui::{Anchor, MenuEntry, Overlay, Tray};
+use crate::ui::{Anchor, FocusBorder, MenuEntry, Overlay, Tray};
 
 define_class!(
     // SAFETY: NSObject has no subclassing requirements, and MenuTarget has no Drop.
@@ -416,6 +416,48 @@ impl MapPanel {
         let y = primary_frame(mtm).height - f.y - f.height;
         self.panel.setFrame_display(
             NSRect::new(NSPoint::new(f.x, y), NSSize::new(f.width, f.height)),
+            true,
+        );
+        self.panel.orderFrontRegardless();
+    }
+
+    pub fn hide(&self) {
+        self.panel.orderOut(None);
+    }
+}
+
+/// The frame around the active window: a click-through panel a line's width
+/// bigger than the window all round, holding only a rounded outline.
+pub struct BorderPanel {
+    mtm: MainThreadMarker,
+    panel: Retained<NSPanel>,
+}
+
+impl BorderPanel {
+    pub fn new(mtm: MainThreadMarker) -> BorderPanel {
+        let panel = floating_panel(mtm);
+        panel.setHasShadow(false);
+        panel.setIgnoresMouseEvents(true);
+        BorderPanel { mtm, panel }
+    }
+
+    pub fn show(&self, border: &FocusBorder) {
+        let w = border.width;
+        let f = border.frame;
+        let size = Rect::new(0.0, 0.0, f.width + 2.0 * w, f.height + 2.0 * w);
+        // Rounder than the window by the line's width, so the two curves run
+        // parallel around macOS's rounded window corners.
+        let outline = plate(self.mtm, size, NSColor::clearColor(), 10.0 + w);
+        outline.setBorderWidth(w);
+        outline.setBorderColor(&color(border.color, 1.0));
+        self.panel.setContentView(Some(&outline));
+        // AppKit's y axis points up from the primary display's bottom edge.
+        let y = primary_frame(self.mtm).height - (f.y - w) - size.height;
+        self.panel.setFrame_display(
+            NSRect::new(
+                NSPoint::new(f.x - w, y),
+                NSSize::new(size.width, size.height),
+            ),
             true,
         );
         self.panel.orderFrontRegardless();

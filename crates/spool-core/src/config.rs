@@ -43,6 +43,15 @@ pub enum ConfigError {
     },
 }
 
+/// One column of the `[[layout]]` Spool arranges windows into.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LayoutColumn {
+    /// App ids, top to bottom: one window of each, stacked.
+    pub apps: Vec<String>,
+    /// A share of the screen; `None` keeps the width the column had.
+    pub width: Option<f64>,
+}
+
 /// Per-app settings from an `[apps."<id>"]` table.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct AppRule {
@@ -87,11 +96,18 @@ pub struct Config {
     /// The same keys with shift: bring the app beside the focused window.
     /// Left out where shift + the key already does something else.
     pub app_bring_keys: HashMap<KeyCombo, String>,
+    /// Draw a border around the active window.
+    pub focus_border: bool,
+    /// Its colour, as red, green, blue.
+    pub focus_border_color: [u8; 3],
+    /// Columns to arrange open windows into, left to right, at start and on
+    /// `apply-layout`.
+    pub layout: Vec<LayoutColumn>,
 }
 
 /// The defaults, in the file format. `Config::default()` is parsed from it, so the
 /// documented defaults and the real ones cannot drift apart.
-pub const DEFAULT_CONFIG: &str = r#"# Spool config. Every setting is optional; delete what you don't change.
+pub const DEFAULT_CONFIG: &str = r##"# Spool config. Every setting is optional; delete what you don't change.
 # Location: ~/.config/spool/config.toml (Windows: %APPDATA%\spool\config.toml)
 
 # Pixels between columns, and between windows stacked in a column.
@@ -117,12 +133,28 @@ scroll-speed = 1.0
 # Where a new window opens: "after-focused" or at the "end" of the strip.
 new-window = "after-focused"
 # Slide windows into place over this many milliseconds; 0 moves them at once.
-# 120 feels smooth; apps that redraw slowly when moved can make it stutter.
+# 200 reads as a slide; on macOS each frame really moves each window, so apps
+# that answer slowly (some Electron apps) can make it step.
 animation-ms = 0
 # Tile the windows already open when Spool starts; false tiles only new ones.
 tile-existing = true
 # Show a map of the strip for a moment after moving around (ctrl+alt+o keeps it up).
 show-position = true
+# Draw a border around the active window, in the gap around it.
+focus-border = true
+focus-border-color = "#f5b43c"
+
+# A layout: columns, left to right, that Spool arranges open windows into when
+# it starts (and on apply-layout, ctrl+alt+shift+a). Each column takes one
+# window of each app it names, stacked top to bottom; apps that aren't open
+# are skipped, and every other window follows in its usual order.
+# [[layout]]
+# app = "com.mitchellh.ghostty"
+# width = 0.5
+#
+# [[layout]]
+# apps = ["com.tinyspeck.slackmacgap", "com.apple.finder"]   # stacked
+# width = 0.333333
 
 # Per-app rules, keyed like ignored-apps (`spool list` shows the ids):
 # [apps."com.apple.Terminal"]
@@ -173,6 +205,7 @@ show-position = true
 "ctrl+alt+f" = "toggle-full-width"
 "ctrl+alt+c" = "center"
 "ctrl+alt+shift+`" = "bring-previous"
+"ctrl+alt+shift+a" = "apply-layout"
 "ctrl+alt+t" = "toggle-float"
 "ctrl+alt+w" = "close-window"
 "ctrl+alt+n" = "move-to-next-display"
@@ -181,7 +214,7 @@ show-position = true
 "ctrl+alt+/" = "show-shortcuts"
 "ctrl+alt+shift+," = "reload-config"
 "ctrl+alt+shift+q" = "quit"
-"#;
+"##;
 
 impl Default for Config {
     fn default() -> Self {
@@ -314,6 +347,15 @@ impl Config {
         if let Some(v) = raw.show_position {
             c.show_position = v;
         }
+        if let Some(v) = raw.focus_border {
+            c.focus_border = v;
+        }
+        if let Some(v) = raw.focus_border_color {
+            c.focus_border_color = hex_color(&v).ok_or(ConfigError::InvalidValue {
+                field: "focus-border-color",
+                reason: "must be a colour like \"#f5b43c\"",
+            })?;
+        }
         let mut apps: Vec<(String, RawAppRule)> =
             raw.apps.unwrap_or_default().into_iter().collect();
         // A stable order, so a clash names the same two apps every time.
@@ -346,6 +388,26 @@ impl Config {
                 },
             );
         }
+        c.layout = raw
+            .layout
+            .unwrap_or_default()
+            .into_iter()
+            .map(|column| {
+                let apps: Vec<String> = column
+                    .app
+                    .into_iter()
+                    .chain(column.apps.into_iter().flatten())
+                    .collect();
+                if apps.is_empty() {
+                    return Err(ConfigError::InvalidValue {
+                        field: "layout",
+                        reason: "each [[layout]] column needs `app = \"<id>\"` or `apps = [...]`",
+                    });
+                }
+                let width = column.width.map(|w| share("layout.width", w)).transpose()?;
+                Ok(LayoutColumn { apps, width })
+            })
+            .collect::<Result<_, _>>()?;
         c.app_bring_keys = c
             .app_keys
             .iter()
@@ -383,6 +445,9 @@ impl Config {
             apps: HashMap::new(),
             app_keys: HashMap::new(),
             app_bring_keys: HashMap::new(),
+            layout: Vec::new(),
+            focus_border: true,
+            focus_border_color: [0xf5, 0xb4, 0x3c],
         }
     }
 }
@@ -400,6 +465,16 @@ fn non_negative(field: &'static str, v: f64) -> Result<f64, ConfigError> {
             reason: "must be 0 or more",
         })
     }
+}
+
+/// `"#f5b43c"` → `[0xf5, 0xb4, 0x3c]`.
+fn hex_color(text: &str) -> Option<[u8; 3]> {
+    let digits = text.strip_prefix('#')?;
+    if digits.len() != 6 {
+        return None;
+    }
+    let byte = |i: usize| u8::from_str_radix(digits.get(i..i + 2)?, 16).ok();
+    Some([byte(0)?, byte(2)?, byte(4)?])
 }
 
 fn share(field: &'static str, v: f64) -> Result<f64, ConfigError> {
@@ -430,7 +505,18 @@ struct RawConfig {
     animation_ms: Option<u32>,
     tile_existing: Option<bool>,
     show_position: Option<bool>,
+    focus_border: Option<bool>,
+    focus_border_color: Option<String>,
     apps: Option<HashMap<String, RawAppRule>>,
+    layout: Option<Vec<RawLayoutColumn>>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+struct RawLayoutColumn {
+    app: Option<String>,
+    apps: Option<Vec<String>>,
+    width: Option<f64>,
 }
 
 #[derive(Deserialize)]

@@ -1,11 +1,11 @@
 //! The engine against a fake window system that records what it was told to do.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use spool_core::{
-    AppId, Command, Config, Display, DisplayId, Engine, Event, FocusedWindow, Platform, Point,
-    Rect, Scope, WindowId, WindowInfo, WindowMove,
+    Animation, AppId, Command, Config, Display, DisplayId, Engine, Event, FocusedWindow, Platform,
+    Point, Rect, Scope, WindowId, WindowInfo, WindowKind, WindowMove,
 };
 
 const SCREEN: Rect = Rect::new(0.0, 0.0, 1000.0, 800.0);
@@ -21,6 +21,10 @@ struct Fake {
     moves: Vec<WindowMove>,
     /// Windows asked to close.
     closed: Vec<u64>,
+    /// Animation start / stop signals, in order.
+    animations: Vec<Animation>,
+    /// Windows that look like dialogs.
+    dialogs: HashSet<u64>,
 }
 
 impl Fake {
@@ -66,6 +70,11 @@ impl Platform for Fake {
                 app_name: format!("app{app}"),
                 app_label: format!("App {app}"),
                 frame,
+                kind: if self.dialogs.contains(&id) {
+                    WindowKind::Dialog
+                } else {
+                    WindowKind::Normal
+                },
             })
             .collect();
         out.sort_by_key(|w| w.id);
@@ -102,6 +111,10 @@ impl Platform for Fake {
         self.closed.push(window.0);
     }
 
+    fn animation(&mut self, state: Animation) {
+        self.animations.push(state);
+    }
+
     fn mouse_button_down(&mut self) -> bool {
         self.mouse_down
     }
@@ -116,13 +129,21 @@ struct World {
 impl World {
     /// Three half-width windows opened left to right, the first focused.
     fn three_windows() -> World {
+        World::three_windows_with("")
+    }
+
+    /// [`World::three_windows`], with more config.
+    fn three_windows_with(config: &str) -> World {
         let mut os = Fake::new();
         [1, 2, 3]
             .iter()
             .for_each(|&id| os.open(id, f64::from(u32::try_from(id).unwrap_or(0)) * 10.0, 495.0));
         os.focused = Some(1);
         let mut world = World {
-            engine: Engine::new(Config::parse("gap = 10\npadding = 0").unwrap_or_default()),
+            engine: Engine::new(
+                Config::parse(&format!("gap = 10\npadding = 0\n{config}"))
+                    .unwrap_or_else(|e| unreachable!("test config: {e}")),
+            ),
             os,
             now: Instant::now(),
         };
@@ -680,4 +701,102 @@ fn an_app_that_has_to_open_first_lands_beside_when_its_window_appears() {
     w.os.open(8, 300.0, 600.0);
     w.send(Event::WindowsChanged(Scope::All));
     assert_eq!(w.os.frame(1).width, before, "not halved for a late window");
+}
+
+const LAYOUT: &str = r#"
+[[layout]]
+app = "app3"
+width = 0.5
+
+[[layout]]
+apps = ["app9", "app1", "app2"]   # app9 isn't open
+width = 0.5
+"#;
+
+#[test]
+fn the_layout_arranges_open_apps_at_start() {
+    let w = World::three_windows_with(LAYOUT);
+    assert_eq!(w.order(), [3, 1, 2]);
+    assert_eq!(w.os.frame(3), Rect::new(0.0, 0.0, 495.0, 800.0));
+    assert_eq!(
+        w.os.frame(1),
+        Rect::new(505.0, 0.0, 495.0, 395.0),
+        "stacked, top"
+    );
+    assert_eq!(
+        w.os.frame(2),
+        Rect::new(505.0, 405.0, 495.0, 395.0),
+        "stacked, bottom"
+    );
+}
+
+#[test]
+fn apply_layout_puts_things_back_after_they_moved() {
+    let mut w = World::three_windows_with(LAYOUT);
+    w.command(Command::Expel);
+    w.command(Command::MoveRight);
+    assert_ne!(w.order(), [3, 1, 2]);
+    w.command(Command::ApplyLayout);
+    assert_eq!(w.os.frame(2), Rect::new(505.0, 405.0, 495.0, 395.0));
+    assert_eq!(w.os.frame(3).x, 0.0);
+}
+
+#[test]
+fn the_focus_frame_follows_the_active_window() {
+    let mut w = World::three_windows();
+    assert_eq!(w.engine.focus_frame(), Some((WindowId(1), w.os.frame(1))));
+    w.command(Command::FocusRight);
+    assert_eq!(w.engine.focus_frame(), Some((WindowId(2), w.os.frame(2))));
+    // Focus went somewhere Spool doesn't tile (the desktop, a dialog): no border.
+    w.os.focused = None;
+    w.send(Event::FocusChanged);
+    assert_eq!(w.engine.focus_frame(), None);
+}
+
+#[test]
+fn a_slide_starts_gently_and_is_bracketed_by_start_and_stop() {
+    let mut w = World::three_windows_with("animation-ms = 160");
+    let start = w.os.frame(2).x;
+    w.command(Command::FocusRight);
+    w.command(Command::FocusRight);
+    assert_eq!(
+        w.os.animations,
+        [Animation::Running],
+        "one start for both presses"
+    );
+    w.wait(16);
+    let moved = (w.os.frame(2).x - start).abs();
+    assert!(
+        moved < 30.0,
+        "the first frame eases in, not a jump: moved {moved}"
+    );
+    (0..20).for_each(|_| w.wait(16));
+    assert_eq!(w.os.animations, [Animation::Running, Animation::Stopped]);
+    assert!(w.os.on_screen(3), "and it ends in place");
+}
+
+#[test]
+fn a_dialog_floats_where_the_app_put_it_until_tiled_by_hand() {
+    let mut w = World::three_windows();
+    let picker = Rect::new(300.0, 200.0, 400.0, 300.0);
+    w.os.windows.insert(9, (1, picker));
+    w.os.dialogs.insert(9);
+    w.send(Event::WindowsChanged(Scope::App(AppId(1))));
+    assert_eq!(w.order(), [1, 2, 3], "no column for the dialog");
+    assert_eq!(w.os.frame(9), picker, "left where the app put it");
+
+    w.os.focused = Some(9);
+    w.command(Command::ToggleFloat);
+    assert_eq!(w.order(), [1, 9, 2, 3], "toggle-float tiles it");
+    w.send(Event::WindowsChanged(Scope::All));
+    assert_eq!(w.order(), [1, 9, 2, 3], "and it stays tiled");
+}
+
+#[test]
+fn a_window_that_turns_always_on_top_leaves_the_strip() {
+    let mut w = World::three_windows();
+    w.os.dialogs.insert(2);
+    w.send(Event::WindowsChanged(Scope::App(AppId(2))));
+    assert_eq!(w.order(), [1, 3]);
+    assert!(w.os.on_screen(2), "it is put on screen, not left parked");
 }

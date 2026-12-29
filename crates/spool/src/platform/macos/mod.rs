@@ -526,6 +526,14 @@ pub fn preview_ui() -> Result<(), Report<PlatformError>> {
     });
     let map_panel = chrome::MapPanel::new(mtm, inbox.clone());
     map_panel.show(&map);
+    // The active-window border, around a made-up window.
+    let border = chrome::BorderPanel::new(mtm);
+    border.show(&crate::ui::FocusBorder {
+        window: spool_core::WindowId(0),
+        frame: spool_core::Rect::new(screen.x + 200.0, screen.y + 150.0, 700.0, 450.0),
+        color: crate::minimap::FOCUSED,
+        width: crate::ui::FOCUS_BORDER_WIDTH,
+    });
     pump_events(mtm, 8.0);
     for raw in inbox.take() {
         if let Raw::MapClick(at) = raw {

@@ -20,11 +20,12 @@ use std::time::Instant;
 use error_stack::Report;
 use spool_core::{
     AppId, Display, DisplayId, Event, FocusedWindow, Key, KeyCombo, Modifiers, Platform, Rect,
-    Resize, Scope, WindowId, WindowInfo, WindowMove,
+    Resize, Scope, WindowId, WindowInfo, WindowKind, WindowMove,
 };
 use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
-    DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
+    DWMWA_BORDER_COLOR, DWMWA_CLOAKED, DWMWA_COLOR_DEFAULT, DWMWA_EXTENDED_FRAME_BOUNDS,
+    DwmGetWindowAttribute, DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO,
@@ -49,8 +50,8 @@ use windows::core::{PWSTR, w};
 use self::chrome::{OverlayWindow, TrayIcon};
 use super::PlatformError;
 use crate::app::{App, Backend, Flow, Input, ScrollUnavailable, Setup};
-use crate::minimap::Minimap;
-use crate::ui::{Overlay, Tray};
+use crate::minimap::{Minimap, Rgb};
+use crate::ui::{FocusBorder, Overlay, Tray};
 
 pub use self::doctor::doctor;
 
@@ -353,6 +354,8 @@ struct WinBackend {
     overlay: Option<OverlayWindow>,
     /// The overview window, and what it shows (to find the window under a click).
     map: Option<(map::MapWindow, Minimap)>,
+    /// The window whose native border is coloured as the active one.
+    bordered: Option<WindowId>,
 }
 
 impl WinBackend {
@@ -448,6 +451,11 @@ impl Platform for WinBackend {
                     app_label: crate::ui::app_title(&self.exe_name(pid)),
                     app_name: self.exe_name(pid),
                     frame: visible_frame(hwnd)?,
+                    kind: if is_topmost(hwnd) {
+                        WindowKind::Dialog
+                    } else {
+                        WindowKind::Normal
+                    },
                 })
             })
             .collect()
@@ -629,6 +637,37 @@ impl Backend for WinBackend {
         }
     }
 
+    /// Windows 11 colours a window's own border (DWMWA_BORDER_COLOR), which
+    /// follows the window by itself. Windows 10 refuses it: no border there.
+    fn set_focus_border(&mut self, border: Option<FocusBorder>) {
+        let paint = |window: WindowId, color: u32| {
+            let size = u32::try_from(size_of::<u32>()).unwrap_or(4);
+            // SAFETY: `color` lives across the call and `size` is its size; a
+            // stale handle or an older Windows just returns an error.
+            unsafe {
+                DwmSetWindowAttribute(
+                    hwnd(window),
+                    DWMWA_BORDER_COLOR,
+                    (&raw const color).cast(),
+                    size,
+                )
+            }
+        };
+        let wanted = border.map(|b| b.window);
+        if let Some(old) = self.bordered.filter(|&old| Some(old) != wanted) {
+            _ = paint(old, DWMWA_COLOR_DEFAULT);
+        }
+        if let Some(border) = border {
+            let Rgb(r, g, b) = border.color;
+            // COLORREF: 0x00BBGGRR.
+            let color = u32::from(r) | u32::from(g) << 8 | u32::from(b) << 16;
+            if let Err(e) = paint(border.window, color) {
+                tracing::debug!("no native border colour (Windows 10?): {e}");
+            }
+        }
+        self.bordered = wanted;
+    }
+
     fn ui_scale(&self) -> f64 {
         // SAFETY: plain query; DPI awareness is set at start-up.
         f64::from(unsafe { windows::Win32::UI::HiDpi::GetDpiForSystem() }) / 96.0
@@ -696,6 +735,13 @@ fn is_tileable(hwnd: HWND) -> bool {
         );
         cloak_ok.is_ok() && cloaked == 0 && GetWindowTextLengthW(hwnd) > 0
     }
+}
+
+/// Always on top: picture-in-picture, call controls, floating panels.
+fn is_topmost(hwnd: HWND) -> bool {
+    // SAFETY: a plain query; a stale handle just reads 0.
+    let ex = WINDOW_EX_STYLE(unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) }.cast_unsigned());
+    ex.contains(WS_EX_TOPMOST)
 }
 
 fn visible_frame(hwnd: HWND) -> Option<Rect> {

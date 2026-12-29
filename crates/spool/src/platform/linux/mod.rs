@@ -5,6 +5,7 @@
 //! Wayland is not supported: by design a Wayland client cannot move other apps'
 //! windows. On Wayland, use a scrolling compositor such as niri.
 
+mod border;
 mod chrome;
 mod doctor;
 mod map;
@@ -19,7 +20,7 @@ use error_stack::{Report, ResultExt};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use spool_core::{
     AppId, Display, DisplayId, Event, FocusedWindow, Key, KeyCombo, Modifiers, Platform, Point,
-    Rect, Resize, Scope, WindowId, WindowInfo, WindowMove,
+    Rect, Resize, Scope, WindowId, WindowInfo, WindowKind, WindowMove,
 };
 use x11rb::connection::Connection;
 use x11rb::protocol::Event as XEvent;
@@ -34,7 +35,7 @@ use self::chrome::{OverlayWindow, Picks, TrayIcon};
 use super::PlatformError;
 use crate::app::{App, Backend, Flow, Input, ScrollUnavailable, Setup};
 use crate::minimap::Minimap;
-use crate::ui::{Overlay, Tray};
+use crate::ui::{FocusBorder, Overlay, Tray};
 
 pub use self::doctor::doctor;
 
@@ -50,6 +51,8 @@ x11rb::atom_manager! {
         _NET_WM_STATE,
         _NET_WM_STATE_HIDDEN,
         _NET_WM_STATE_FULLSCREEN,
+        _NET_WM_STATE_ABOVE,
+        _NET_WM_STATE_MODAL,
         _NET_WM_STATE_MAXIMIZED_VERT,
         _NET_WM_STATE_MAXIMIZED_HORZ,
         _NET_WM_WINDOW_TYPE,
@@ -178,6 +181,8 @@ struct X11Backend {
     tray: Option<TrayIcon>,
     overlay: Option<OverlayWindow>,
     map: Option<map::MapWindow>,
+    /// Made on first use.
+    border: Option<border::BorderWindow>,
 }
 
 impl X11Backend {
@@ -210,6 +215,7 @@ impl X11Backend {
             tray: None,
             overlay: None,
             map: None,
+            border: None,
         })
     }
 
@@ -328,6 +334,17 @@ impl X11Backend {
                 flags & MIN_AND_MAX == MIN_AND_MAX && min_w == max_w && min_h == max_h
             }
             _ => false,
+        }
+    }
+
+    /// Always on top (picture-in-picture, call controls) or modal: floats.
+    fn kind(&self, window: Window) -> WindowKind {
+        let a = &self.atoms;
+        let states = self.prop32(window, a._NET_WM_STATE);
+        if states.contains(&a._NET_WM_STATE_ABOVE) || states.contains(&a._NET_WM_STATE_MODAL) {
+            WindowKind::Dialog
+        } else {
+            WindowKind::Normal
         }
     }
 
@@ -498,6 +515,7 @@ impl Platform for X11Backend {
                 app_label: name.clone(),
                 app_name: name,
                 frame,
+                kind: self.kind(window),
             });
         }
         out
@@ -723,6 +741,24 @@ impl Backend for X11Backend {
     fn hide_map(&mut self) {
         if let Some(window) = &mut self.map {
             window.hide(&self.conn);
+        }
+    }
+
+    fn set_focus_border(&mut self, border: Option<FocusBorder>) {
+        match border {
+            Some(border) => {
+                if self.border.is_none() {
+                    self.border = border::BorderWindow::create(&self.conn, self.root);
+                }
+                if let Some(window) = &mut self.border {
+                    window.show(&self.conn, &border);
+                }
+            }
+            None => {
+                if let Some(window) = &self.border {
+                    window.hide(&self.conn);
+                }
+            }
         }
     }
 

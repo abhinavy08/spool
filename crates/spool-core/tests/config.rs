@@ -166,3 +166,22 @@ fn app_keys_parse_and_clashes_are_explained() {
         .unwrap_or_else(|e| e.to_string());
     assert!(message.contains("both a and b"), "{message}");
 }
+
+#[test]
+fn a_layout_needs_an_app_in_every_column() {
+    let config =
+        Config::parse("[[layout]]\napp = \"a\"\n[[layout]]\napps = [\"b\", \"c\"]\nwidth = 0.25\n")
+            .unwrap_or_else(|e| unreachable!("valid config: {e}"));
+    let columns: Vec<(Vec<&str>, Option<f64>)> = config
+        .layout
+        .iter()
+        .map(|c| (c.apps.iter().map(String::as_str).collect(), c.width))
+        .collect();
+    assert_eq!(columns, [(vec!["a"], None), (vec!["b", "c"], Some(0.25))]);
+
+    let empty = Config::parse("[[layout]]\nwidth = 0.5\n");
+    let message = empty
+        .map(|_| String::new())
+        .unwrap_or_else(|e| e.to_string());
+    assert!(message.contains("needs `app"), "{message}");
+}

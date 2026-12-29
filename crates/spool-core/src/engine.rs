@@ -50,6 +50,18 @@ pub struct WindowInfo {
     /// The app's name as people know it ("Ghostty"), for showing.
     pub app_label: String,
     pub frame: Rect,
+    pub kind: WindowKind,
+}
+
+/// What a window is for, as far as the backend can tell.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WindowKind {
+    /// An ordinary app window: tiled.
+    #[default]
+    Normal,
+    /// A dialog, picture-in-picture or always-on-top panel: left floating
+    /// where the app put it, unless the user tiles it with `toggle-float`.
+    Dialog,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -91,6 +103,10 @@ pub trait Platform {
     fn close(&mut self, window: WindowId);
     /// The user is dragging something: hold off judging window geometry.
     fn mouse_button_down(&mut self) -> bool;
+    /// Windows start sliding (a burst of [`Platform::set_frames`] calls, one
+    /// per frame, follows) or have stopped. A backend can hold expensive
+    /// per-move setup for the whole slide. Does nothing by default.
+    fn animation(&mut self, _state: Animation) {}
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -171,6 +187,13 @@ struct PendingBring {
 
 /// How long [`Event::BringApp`] waits for an app that has no window yet.
 const BRING_WAIT: Duration = Duration::from_secs(5);
+
+/// See [`Platform::animation`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Animation {
+    Running,
+    Stopped,
+}
 
 /// Whether a layout pass may slide windows (when animation is on) or jumps.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -291,6 +314,8 @@ pub struct Engine {
     strips: HashMap<DisplayId, Strip>,
     windows: HashMap<WindowId, Managed>,
     floating: HashSet<WindowId>,
+    /// Dialog-like windows the user tiled anyway with `toggle-float`.
+    tile_anyway: HashSet<WindowId>,
     active_display: Option<DisplayId>,
     pending_focus: Option<(WindowId, Instant)>,
     verify: HashSet<WindowId>,
@@ -306,6 +331,8 @@ pub struct Engine {
     previous_focused: Option<WindowId>,
     /// An app asked to come beside a window before it had one to bring.
     bring_pending: Option<PendingBring>,
+    /// The window the OS last said (or we last made) active, tiled or not.
+    os_focus: Option<WindowId>,
 }
 
 impl Engine {
@@ -316,6 +343,7 @@ impl Engine {
             strips: HashMap::new(),
             windows: HashMap::new(),
             floating: HashSet::new(),
+            tile_anyway: HashSet::new(),
             active_display: None,
             pending_focus: None,
             verify: HashSet::new(),
@@ -330,6 +358,7 @@ impl Engine {
             last_focused: None,
             previous_focused: None,
             bring_pending: None,
+            os_focus: None,
         }
     }
 
@@ -443,6 +472,7 @@ impl Engine {
                     Existing::Leave
                 };
                 self.discover(p, existing);
+                self.apply_layout();
                 self.follow_focus(p, now);
             }
             Event::WindowsChanged(scope) => self.reconcile(p, scope),
@@ -505,11 +535,15 @@ impl Engine {
         if !moves.is_empty() {
             p.set_frames(&moves);
         }
+        if started && self.next_frame.is_none() {
+            p.animation(Animation::Running);
+        }
         if started || self.next_frame.is_some_and(|t| t <= now) {
             self.step_animation(p, now);
         }
         if let Some(id) = self.focus_request.take() {
             p.focus(id);
+            self.os_focus = Some(id);
             self.pending_focus = Some((id, now + FOCUS_GRACE));
         }
         self.note_focus();
@@ -519,7 +553,9 @@ impl Engine {
     /// left stranded in a parking corner.
     pub fn restore<P: Platform>(&mut self, p: &mut P) {
         self.tracks.clear();
-        self.next_frame = None;
+        if self.next_frame.take().is_some() {
+            p.animation(Animation::Stopped);
+        }
         let s = self.config.layout_settings();
         let moves: Vec<WindowMove> = self
             .displays
@@ -566,6 +602,7 @@ impl Engine {
             Command::TogglePause => return self.pause(p),
             Command::FocusPrevious => return self.focus_previous(),
             Command::BringPrevious => return self.bring_previous(),
+            Command::ApplyLayout => return self.apply_layout(),
             c if c.is_app_level() => return,
             _ => {}
         }
@@ -638,6 +675,7 @@ impl Engine {
             | Command::TogglePause
             | Command::FocusPrevious
             | Command::BringPrevious
+            | Command::ApplyLayout
             | Command::ShowShortcuts
             | Command::ToggleOverview
             | Command::OpenConfig
@@ -657,6 +695,7 @@ impl Engine {
         self.strips.values_mut().for_each(|s| *s = Strip::default());
         self.windows.clear();
         self.floating.clear();
+        self.tile_anyway.clear();
         self.verify.clear();
         self.remembered.clear();
         self.dirty.clear();
@@ -684,11 +723,75 @@ impl Engine {
         }
     }
 
+    /// Where the active window is on screen, for drawing a border around
+    /// it: only while a tiled, on-screen window really has the OS's focus.
+    pub fn focus_frame(&self) -> Option<(WindowId, Rect)> {
+        if self.mode == Mode::Paused {
+            return None;
+        }
+        let id = self
+            .focused_tiled()
+            .filter(|&id| self.os_focus == Some(id))?;
+        let m = self.windows.get(&id).filter(|m| !m.parked)?;
+        Some((id, m.shown.or(m.last_applied)?))
+    }
+
     /// The tiled window that has focus on the active display.
     fn focused_tiled(&self) -> Option<WindowId> {
         self.current_display()
             .and_then(|d| self.strips.get(&d))
             .and_then(Strip::focused_window)
+    }
+
+    /// Arranges each display's windows as `[[layout]]` says: one window of
+    /// each named app per column, the first one in strip order not already
+    /// used, so an app named twice gives its second window.
+    fn apply_layout(&mut self) {
+        if self.config.layout.is_empty() {
+            return;
+        }
+        let ids: Vec<DisplayId> = self.strips.keys().copied().collect();
+        for d in ids {
+            let Some(strip) = self.strips.get_mut(&d) else {
+                continue;
+            };
+            let mut free: Vec<WindowId> = strip.windows().collect();
+            let widths: HashMap<WindowId, ColumnWidth> = strip
+                .columns()
+                .iter()
+                .flat_map(|c| c.windows().iter().map(move |&w| (w, c.width())))
+                .collect();
+            let windows = &self.windows;
+            let plan: Vec<(Vec<WindowId>, ColumnWidth)> = self
+                .config
+                .layout
+                .iter()
+                .filter_map(|column| {
+                    let picked: Vec<WindowId> = column
+                        .apps
+                        .iter()
+                        .filter_map(|app| {
+                            let i = free.iter().position(|id| {
+                                windows
+                                    .get(id)
+                                    .is_some_and(|m| m.app_name.eq_ignore_ascii_case(app))
+                            })?;
+                            Some(free.remove(i))
+                        })
+                        .collect();
+                    let first = *picked.first()?;
+                    let width = column
+                        .width
+                        .map(ColumnWidth::Fraction)
+                        .or_else(|| widths.get(&first).copied())?;
+                    Some((picked, width))
+                })
+                .collect();
+            if !plan.is_empty() {
+                strip.arrange(plan);
+                self.mark(d, View::Reveal);
+            }
+        }
     }
 
     fn bring_previous(&mut self) {
@@ -841,29 +944,36 @@ impl Engine {
         };
         let id = focused.window;
         if self.windows.contains_key(&id) {
-            let area = self
-                .display_of(id)
-                .and_then(|d| self.display(d))
-                .map(|d| d.area);
-            self.remove(id);
-            self.floating.insert(id);
-            // Pull it fully on screen and centre it, so it can't stay parked.
-            if let (Some(area), Some(frame)) = (area, p.frame(id)) {
-                let (w, h) = (
-                    frame.width.min(area.width * 0.8),
-                    frame.height.min(area.height * 0.8),
-                );
-                let c = area.center();
-                let frame = Rect::new(c.x - w / 2.0, c.y - h / 2.0, w, h).rounded();
-                p.set_frames(&[WindowMove {
-                    window: id,
-                    frame,
-                    resize: Resize::Apply,
-                }]);
-            }
+            self.tile_anyway.remove(&id);
+            self.float(p, id);
             self.focus_request = Some(id);
         } else if self.floating.remove(&id) {
+            self.tile_anyway.insert(id);
             self.reconcile(p, Scope::App(focused.app));
+        }
+    }
+
+    /// Takes a tiled window out of the strip and centres it on its display,
+    /// fully on screen, so it can't stay parked.
+    fn float<P: Platform>(&mut self, p: &mut P, id: WindowId) {
+        let area = self
+            .display_of(id)
+            .and_then(|d| self.display(d))
+            .map(|d| d.area);
+        self.remove(id);
+        self.floating.insert(id);
+        if let (Some(area), Some(frame)) = (area, p.frame(id)) {
+            let (w, h) = (
+                frame.width.min(area.width * 0.8),
+                frame.height.min(area.height * 0.8),
+            );
+            let c = area.center();
+            let frame = Rect::new(c.x - w / 2.0, c.y - h / 2.0, w, h).rounded();
+            p.set_frames(&[WindowMove {
+                window: id,
+                frame,
+                resize: Resize::Apply,
+            }]);
         }
     }
 
@@ -1100,15 +1210,24 @@ impl Engine {
         let mut infos = infos;
         infos.sort_by(|a, b| a.frame.x.total_cmp(&b.frame.x));
         for info in infos {
-            if !self.windows.contains_key(&info.id)
-                && !self.floating.contains(&info.id)
-                && !self.config.is_floating_app(&info.app_name)
-            {
-                self.add(&info, frontmost);
+            let id = info.id;
+            if self.floating.contains(&id) || self.config.is_floating_app(&info.app_name) {
+                continue;
+            }
+            let dialog = info.kind == WindowKind::Dialog && !self.tile_anyway.contains(&id);
+            match (dialog, self.windows.contains_key(&id)) {
+                (false, false) => self.add(&info, frontmost),
+                (false, true) => {}
+                (true, false) => {
+                    self.floating.insert(id);
+                }
+                // Some apps raise a window to always-on-top just after opening it.
+                (true, true) => self.float(p, id),
             }
         }
         if scope == Scope::All {
             self.floating.retain(|id| listed.contains(id));
+            self.tile_anyway.retain(|id| listed.contains(id));
         }
     }
 
@@ -1194,9 +1313,11 @@ impl Engine {
     /// Follows OS focus (clicks, app switcher) by scrolling to the focused window.
     fn follow_focus<P: Platform>(&mut self, p: &mut P, now: Instant) {
         let Some(focused) = p.focused_window() else {
+            self.os_focus = None;
             return;
         };
         let id = focused.window;
+        self.os_focus = Some(id);
         if !self.windows.contains_key(&id) && !self.floating.contains(&id) {
             self.reconcile(p, Scope::App(focused.app));
         }
@@ -1380,7 +1501,7 @@ impl Engine {
         })
     }
 
-    /// Moves every sliding window one frame along its track (ease-out), parking
+    /// Moves every sliding window one frame along its track (ease-in-out), parking
     /// it while it is wholly off screen; finished tracks settle at their end.
     fn step_animation<P: Platform>(&mut self, p: &mut P, now: Instant) {
         let duration = f64::from(self.config.animation_ms.max(1)) / 1000.0;
@@ -1392,7 +1513,7 @@ impl Engine {
                 track.end
             } else {
                 running.push(track);
-                let e = 1.0 - (1.0 - t.max(0.0)).powi(3);
+                let e = ease_in_out(t.max(0.0));
                 let (from, to) = (track.from, track.to);
                 let f = Rect::new(
                     from.x + (to.x - from.x) * e,
@@ -1414,6 +1535,9 @@ impl Engine {
         self.tracks = running;
         if !moves.is_empty() {
             p.set_frames(&moves);
+        }
+        if self.next_frame.is_none() {
+            p.animation(Animation::Stopped);
         }
     }
 }
@@ -1456,4 +1580,14 @@ fn parking_spot(displays: &[Display], display: &Display, frame: Rect) -> Rect {
     };
     let corner = corners.iter().find(|p| clear(p)).unwrap_or(&corners[0]);
     Rect::new(corner.x, corner.y, frame.width, frame.height)
+}
+
+/// Cubic ease-in-out over 0..=1: a gentle start, so the first frame isn't a
+/// jump, and a gentle stop.
+fn ease_in_out(t: f64) -> f64 {
+    if t < 0.5 {
+        4.0 * t * t * t
+    } else {
+        1.0 - (-2.0 * t + 2.0).powi(3) / 2.0
+    }
 }

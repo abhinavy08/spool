@@ -160,6 +160,7 @@ The shortcut list (`ctrl+alt+/`) groups them the same way.
 | `]` | take it back out into its own column |
 | `n` | send the window to the next display |
 | `` shift+` `` | bring the previous window beside this one, half and half |
+| `shift+a` | arrange windows as in your [layout](#a-layout-at-start) |
 
 **Resize**
 
@@ -197,6 +198,20 @@ The shortcut list (`ctrl+alt+/`) groups them the same way.
 - Resize a window by hand and its column keeps the new width.
 - Drag a tiled window and it snaps back when you let go. Float it with `t` to
   move it freely.
+
+### Dialogs and picture-in-picture
+
+Windows that belong on top of another one float where the app put them
+instead of getting a column:
+
+- always-on-top windows: picture-in-picture, call controls, floating panels;
+- modal dialogs;
+- on macOS, windows with no title-bar buttons at all, such as share pickers.
+
+`spool list` marks each one "floats (dialog)". If Spool guesses wrong, focus
+the window and press `ctrl+alt+t` to tile it (or to float a tiled one); Spool
+remembers that until the window closes. On Windows and Linux, windows owned by
+another window (most dialogs) were already left alone.
 
 ### Commands
 
@@ -238,9 +253,11 @@ defaults and shows what's wrong.
 | `scroll-modifiers` | `"ctrl+alt"` | keys to hold while scrolling; `"none"` turns it off |
 | `scroll-speed` | `1.0` | scroll speed; negative reverses the direction |
 | `new-window` | `"after-focused"` | where new windows open: `"after-focused"` or `"end"` of the row |
-| `animation-ms` | `0` | slide windows into place over this many ms (`120` feels smooth); `0` moves them at once |
+| `animation-ms` | `0` | slide windows into place over this many ms (`200` reads as a slide); `0` moves them at once |
 | `tile-existing` | `true` | tile windows already open at start; `false` tiles only new ones |
 | `show-position` | `true` | flash the overview after moving between columns |
+| `focus-border` | `true` | draw a border around the active window |
+| `focus-border-color` | `"#f5b43c"` | its colour |
 
 `ignored-apps` takes the app's identifier, not its display name:
 
@@ -261,6 +278,45 @@ window's edge with the mouse does the same: the column keeps the width you
 dragged to, and in a stack the window keeps its height while the others share
 the rest. `r` / `shift+r` jump straight to the `width-presets`, and `f`
 toggles full width.
+
+### The active window
+
+The active window gets an amber border, in the gap around it, so it covers
+nothing and takes no clicks. Change its colour with `focus-border-color`, or
+turn it off with `focus-border = false`.
+
+- On macOS and Linux, Spool draws the border itself.
+- On Windows 11, Spool colours the window's own border instead. Windows 10
+  can't colour window borders, so there's no border there; `spool doctor` says
+  so.
+
+### A layout at start
+
+List the columns you want, left to right, and Spool arranges your open apps
+that way when it starts. `ctrl+alt+shift+a` arranges them again at any time.
+
+```toml
+[[layout]]
+app = "com.mitchellh.ghostty"
+width = 0.5
+
+[[layout]]
+app = "com.brave.Browser"
+width = 0.5
+
+[[layout]]
+apps = ["com.tinyspeck.slackmacgap", "com.apple.finder"]   # stacked, top to bottom
+width = 0.333333
+```
+
+- Each column takes one window of each app it names. Naming an app twice
+  takes its second window.
+- Apps that aren't open are skipped, and windows not in the layout follow in
+  their usual order.
+- `width` is a share of the screen. Leave it out to keep the window's current
+  width.
+- Spool doesn't open apps for the layout, and apps opened later aren't moved
+  into it: press `ctrl+alt+shift+a` once they're open.
 
 ### Two apps side by side (e.g. to drag and drop)
 
@@ -342,7 +398,7 @@ ignored-apps = ["com.apple.calculator"]
   `focus-previous`, `move-left`, `move-right`, `move-up`,
   `move-down`, `consume-into-left`, `expel`, `grow-width`, `shrink-width`,
   `grow-height`, `shrink-height`, `cycle-width`,
-  `cycle-width-back`, `toggle-full-width`, `center`, `toggle-float`, `close-window`, `bring-previous`,
+  `cycle-width-back`, `toggle-full-width`, `center`, `toggle-float`, `close-window`, `bring-previous`, `apply-layout`,
   `move-to-next-display`, `retile`, `toggle-pause`, `toggle-overview`, `show-shortcuts`,
   `open-config`, `reload-config`, `quit`.
 - A wrong key or action name gives a clear error, and `spool check-config`
@@ -405,7 +461,18 @@ Speed comes from not touching windows that don't need it:
 
 Animation (`animation-ms`) is off by default: every frame is a real move of
 every sliding window, and some apps redraw slowly when moved. Scrolling never
-animates, since it already follows your fingers.
+animates, since it already follows your fingers. To keep slides as smooth as
+the apps allow:
+
+- Each app's windows move on their own thread, so a frame costs the slowest
+  app, not the sum of all of them.
+- Chromium and Electron apps turn on `AXEnhancedUserInterface` for assistive
+  apps, which makes every move slow. Spool turns it off once for the whole
+  slide and back on at the end, instead of around every frame.
+- The motion eases in and out, so the first frame is a small step, not a jump.
+
+Spool can't composite windows the way a Wayland compositor such as niri does,
+so a slide is only as smooth as the slowest app answers.
 
 Off-screen columns are parked in a bottom corner of their display, with 1px
 showing, rather than minimised or moved to other displays. Apps keep running
