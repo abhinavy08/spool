@@ -599,6 +599,8 @@ impl Engine {
                 return;
             }
             Command::MoveToNextDisplay => return self.move_to_next_display(),
+            Command::MoveStripToNextDisplay => return self.move_strip_to_next_display(),
+            Command::FocusNextDisplay => return self.focus_next_display(),
             Command::TogglePause => return self.pause(p),
             Command::FocusPrevious => return self.focus_previous(),
             Command::BringPrevious => return self.bring_previous(),
@@ -672,6 +674,8 @@ impl Engine {
             | Command::ToggleFloat
             | Command::CloseWindow
             | Command::MoveToNextDisplay
+            | Command::MoveStripToNextDisplay
+            | Command::FocusNextDisplay
             | Command::TogglePause
             | Command::FocusPrevious
             | Command::BringPrevious
@@ -977,13 +981,12 @@ impl Engine {
         }
     }
 
-    fn move_to_next_display(&mut self) {
-        let Some(from) = self.current_display() else {
-            return;
-        };
+    /// The display after `from`, left to right (then top to bottom), wrapping
+    /// round; None with a single display.
+    fn next_display(&self, from: DisplayId) -> Option<DisplayId> {
         let mut ordered: Vec<&Display> = self.displays.iter().collect();
         if ordered.len() < 2 {
-            return;
+            return None;
         }
         ordered.sort_by(|a, b| {
             a.frame
@@ -991,10 +994,58 @@ impl Engine {
                 .total_cmp(&b.frame.x)
                 .then(a.frame.y.total_cmp(&b.frame.y))
         });
-        let Some(i) = ordered.iter().position(|d| d.id == from) else {
+        let i = ordered.iter().position(|d| d.id == from)?;
+        Some(ordered[(i + 1) % ordered.len()].id)
+    }
+
+    /// Makes the next display the active one and focuses the window its strip
+    /// last had focused, scrolled into view. An empty display just becomes
+    /// active, so the next press goes on from there.
+    fn focus_next_display(&mut self) {
+        let Some(from) = self.current_display() else {
             return;
         };
-        let to = ordered[(i + 1) % ordered.len()].id;
+        let Some(to) = self.next_display(from) else {
+            return;
+        };
+        self.active_display = Some(to);
+        if let Some(id) = self.strips.entry(to).or_default().focused_window() {
+            self.focus_request = Some(id);
+            self.mark(to, View::Reveal);
+        }
+    }
+
+    /// Moves the whole strip, columns, stacks and widths kept, after the next
+    /// display's own columns; focus follows the window that had it.
+    fn move_strip_to_next_display(&mut self) {
+        let Some(from) = self.current_display() else {
+            return;
+        };
+        let Some(to) = self.next_display(from) else {
+            return;
+        };
+        let Some(strip) = self.strips.insert(from, Strip::default()) else {
+            return;
+        };
+        let focused = strip.focused_window();
+        let target = self.strips.entry(to).or_default();
+        target.append_columns(strip.columns().iter().cloned());
+        if let Some(id) = focused {
+            target.focus(id);
+            self.focus_request = Some(id);
+        }
+        self.active_display = Some(to);
+        self.mark(from, View::Reveal);
+        self.mark(to, View::Reveal);
+    }
+
+    fn move_to_next_display(&mut self) {
+        let Some(from) = self.current_display() else {
+            return;
+        };
+        let Some(to) = self.next_display(from) else {
+            return;
+        };
         let Some(strip) = self.strips.get_mut(&from) else {
             return;
         };
@@ -1515,11 +1566,14 @@ impl Engine {
                 running.push(track);
                 let e = ease_in_out(t.max(0.0));
                 let (from, to) = (track.from, track.to);
+                // The smaller size until the end: a window that grows at its
+                // old spot can run past the screen edge, where the OS cuts it
+                // short, and the slide's later frames only move it.
                 let f = Rect::new(
                     from.x + (to.x - from.x) * e,
                     from.y + (to.y - from.y) * e,
-                    to.width,
-                    to.height,
+                    from.width.min(to.width),
+                    from.height.min(to.height),
                 )
                 .rounded();
                 match self.display(track.display) {

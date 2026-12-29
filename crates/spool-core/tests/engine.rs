@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use spool_core::{
     Animation, AppId, Command, Config, Display, DisplayId, Engine, Event, FocusedWindow, Platform,
-    Point, Rect, Scope, WindowId, WindowInfo, WindowKind, WindowMove,
+    Point, Rect, Resize, Scope, WindowId, WindowInfo, WindowKind, WindowMove,
 };
 
 const SCREEN: Rect = Rect::new(0.0, 0.0, 1000.0, 800.0);
@@ -25,6 +25,9 @@ struct Fake {
     animations: Vec<Animation>,
     /// Windows that look like dialogs.
     dialogs: HashSet<u64>,
+    /// Behave like a real window: a position-only move keeps the size, and a
+    /// window can't be sized past the screen's right edge.
+    real_sizes: bool,
 }
 
 impl Fake {
@@ -96,7 +99,14 @@ impl Platform for Fake {
     fn set_frames(&mut self, moves: &[WindowMove]) {
         for m in moves {
             if let Some(w) = self.windows.get_mut(&m.window.0) {
-                w.1 = m.frame;
+                let f = m.frame;
+                w.1 = match (self.real_sizes, m.resize) {
+                    (false, _) => f,
+                    (true, Resize::Keep) => Rect::new(f.x, f.y, w.1.width, w.1.height),
+                    (true, Resize::Apply) => {
+                        Rect::new(f.x, f.y, f.width.min(SCREEN.max_x() - f.x), f.height)
+                    }
+                };
             }
         }
         self.moves.extend_from_slice(moves);
@@ -799,4 +809,82 @@ fn a_window_that_turns_always_on_top_leaves_the_strip() {
     w.send(Event::WindowsChanged(Scope::App(AppId(2))));
     assert_eq!(w.order(), [1, 3]);
     assert!(w.os.on_screen(2), "it is put on screen, not left parked");
+}
+
+#[test]
+fn the_whole_strip_moves_to_the_next_display_and_back() {
+    let mut w = World::three_windows();
+    let second = Rect::new(1000.0, 0.0, 800.0, 600.0);
+    w.os.displays.push(Display {
+        id: DisplayId(2),
+        frame: second,
+        area: second,
+    });
+    w.send(Event::DisplaysChanged);
+    w.command(Command::FocusRight);
+    w.command(Command::MoveStripToNextDisplay);
+    assert_eq!(w.order(), Vec::<u64>::new(), "nothing left behind");
+    let on_second: Vec<u64> = w
+        .engine
+        .strip(DisplayId(2))
+        .map(|s| s.windows().map(|id| id.0).collect())
+        .unwrap_or_default();
+    assert_eq!(on_second, [1, 2, 3], "order kept");
+    assert!(
+        second.intersects(&w.os.frame(2)),
+        "the focused one is shown there"
+    );
+    assert_eq!(w.os.focus_calls.last(), Some(&2), "and keeps focus");
+
+    w.command(Command::MoveStripToNextDisplay);
+    assert_eq!(w.order(), [1, 2, 3], "and it comes back");
+}
+
+#[test]
+fn focus_cycles_between_displays() {
+    let mut w = World::three_windows();
+    let second = Rect::new(1000.0, 0.0, 800.0, 600.0);
+    w.os.displays.push(Display {
+        id: DisplayId(2),
+        frame: second,
+        area: second,
+    });
+    w.send(Event::DisplaysChanged);
+    w.command(Command::FocusRight);
+    w.command(Command::MoveToNextDisplay);
+    assert_eq!(
+        w.os.focus_calls.last(),
+        Some(&2),
+        "2 went to the second display"
+    );
+
+    w.command(Command::FocusNextDisplay);
+    assert_eq!(
+        w.os.focus_calls.last(),
+        Some(&1),
+        "back on the first display"
+    );
+    w.command(Command::FocusNextDisplay);
+    assert_eq!(w.os.focus_calls.last(), Some(&2), "and round again");
+}
+
+#[test]
+fn full_width_takes_effect_on_the_first_press_while_sliding() {
+    let mut w = World::three_windows_with("animation-ms = 160");
+    w.os.real_sizes = true;
+    w.command(Command::FocusRight);
+    (0..30).for_each(|_| w.wait(16));
+    assert!(w.os.on_screen(2), "the right-hand window of two");
+
+    w.command(Command::ToggleFullWidth);
+    (0..30).for_each(|_| w.wait(16));
+    w.send(Event::WindowGeometryChanged(WindowId(2)));
+    (0..30).for_each(|_| w.wait(16));
+    assert_eq!(w.os.frame(2).x, SCREEN.x);
+    assert_eq!(w.os.frame(2).width, SCREEN.width, "full width, not cut off");
+    assert_eq!(
+        w.width_of(2),
+        Some(spool_core::ColumnWidth::Fraction(1.0)),
+        "still full width, so a second press goes back"
+    );
 }

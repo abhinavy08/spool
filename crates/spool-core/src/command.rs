@@ -104,6 +104,10 @@ pub enum Command {
     /// Close the focused window, as its close button would.
     CloseWindow,
     MoveToNextDisplay,
+    /// Focus the next display's strip, cycling round.
+    FocusNextDisplay,
+    /// Move every column of this display, in order, to the next display.
+    MoveStripToNextDisplay,
     /// Rescan every window and lay everything out again.
     Retile,
     /// Stop tiling (every window comes back on screen) or start again.
@@ -121,7 +125,7 @@ pub enum Command {
 }
 
 /// Commands with a fixed name, in the order help texts list them.
-const NAMED: [(Command, &str, &str); 33] = [
+const NAMED: [(Command, &str, &str); 35] = [
     (
         Command::FocusLeft,
         "focus-left",
@@ -203,6 +207,16 @@ const NAMED: [(Command, &str, &str); 33] = [
         Command::MoveToNextDisplay,
         "move-to-next-display",
         "send to the next display",
+    ),
+    (
+        Command::FocusNextDisplay,
+        "focus-next-display",
+        "go to the next display",
+    ),
+    (
+        Command::MoveStripToNextDisplay,
+        "move-strip-to-next-display",
+        "send every window here to the next display",
     ),
     (Command::Retile, "retile", "re-arrange every window"),
     (
@@ -288,6 +302,7 @@ impl Command {
             | Command::FocusLast
             | Command::FocusColumn(_)
             | Command::FocusPrevious
+            | Command::FocusNextDisplay
             | Command::Center => Section::Navigate,
             Command::MoveLeft
             | Command::MoveRight
@@ -297,7 +312,8 @@ impl Command {
             | Command::Expel
             | Command::BringPrevious
             | Command::ApplyLayout
-            | Command::MoveToNextDisplay => Section::Arrange,
+            | Command::MoveToNextDisplay
+            | Command::MoveStripToNextDisplay => Section::Arrange,
             Command::GrowWidth
             | Command::ShrinkWidth
             | Command::GrowHeight

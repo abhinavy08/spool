@@ -148,6 +148,7 @@ The shortcut list (`ctrl+alt+/`) groups them the same way.
 | `a` / `e` | jump to the first / last column |
 | `1` … `9` | jump to column 1 … 9 |
 | `` ` `` | back to the previously focused window |
+| `m` | go to the next display (cycles between monitors) |
 | `c` | centre the focused column |
 
 **Rearrange**
@@ -159,6 +160,7 @@ The shortcut list (`ctrl+alt+/`) groups them the same way.
 | `[` | stack this window into the column on its left |
 | `]` | take it back out into its own column |
 | `n` | send the window to the next display |
+| `shift+n` | send the whole strip to the next display (again to bring it back) |
 | `` shift+` `` | bring the previous window beside this one, half and half |
 | `shift+a` | arrange windows as in your [layout](#a-layout-at-start) |
 
@@ -361,7 +363,7 @@ key = "ctrl+alt+d"
   name next to its id.
 - A key that's already a shortcut is refused with a message saying which one.
   To reuse it, free it first with `"ctrl+alt+t" = "none"` under `[bindings]`.
-  Free `ctrl+alt` letters by default: `b d g i m p q s u v x y z`.
+  Free `ctrl+alt` letters by default: `b d g i p q s u v x y z`.
 - App keys appear in the shortcut list (`ctrl+alt+/`) as "jump to Ghostty".
 
 Per-app rules use the same identifiers:
@@ -399,7 +401,7 @@ ignored-apps = ["com.apple.calculator"]
   `move-down`, `consume-into-left`, `expel`, `grow-width`, `shrink-width`,
   `grow-height`, `shrink-height`, `cycle-width`,
   `cycle-width-back`, `toggle-full-width`, `center`, `toggle-float`, `close-window`, `bring-previous`, `apply-layout`,
-  `move-to-next-display`, `retile`, `toggle-pause`, `toggle-overview`, `show-shortcuts`,
+  `focus-next-display`, `move-to-next-display`, `move-strip-to-next-display`, `retile`, `toggle-pause`, `toggle-overview`, `show-shortcuts`,
   `open-config`, `reload-config`, `quit`.
 - A wrong key or action name gives a clear error, and `spool check-config`
   catches it before you run.
