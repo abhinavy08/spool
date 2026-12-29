@@ -19,8 +19,8 @@ use std::time::Instant;
 use error_stack::{Report, ResultExt};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use spool_core::{
-    AppId, Display, DisplayId, Event, FocusedWindow, Key, KeyCombo, Modifiers, Platform, Point,
-    Rect, Resize, Scope, WindowId, WindowInfo, WindowKind, WindowMove,
+    AppId, Display, DisplayId, Event, FocusedWindow, Key, KeyCombo, Modifiers, Pin, Platform,
+    Point, Rect, Resize, Scope, WindowId, WindowInfo, WindowKind, WindowMove,
 };
 use x11rb::connection::Connection;
 use x11rb::protocol::Event as XEvent;
@@ -602,6 +602,20 @@ impl Platform for X11Backend {
         };
         // Source 2 = pager, timestamp 0 = CurrentTime.
         self.client_message(w, self.atoms._NET_ACTIVE_WINDOW, [2, 0, 0, 0, 0]);
+        _ = self.conn.flush();
+    }
+
+    fn pin(&mut self, window: WindowId, pin: Pin) {
+        let Ok(w) = Window::try_from(window.0) else {
+            return;
+        };
+        // _NET_WM_STATE_ADD (1) or _REMOVE (0) "above", from a pager (2).
+        let action = match pin {
+            Pin::On => 1,
+            Pin::Off => 0,
+        };
+        let above = self.atoms._NET_WM_STATE_ABOVE;
+        self.client_message(w, self.atoms._NET_WM_STATE, [action, above, 0, 2, 0]);
         _ = self.conn.flush();
     }
 

@@ -4,8 +4,8 @@ use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use spool_core::{
-    Animation, AppId, Command, Config, Display, DisplayId, Engine, Event, FocusedWindow, Platform,
-    Point, Rect, Resize, Scope, WindowId, WindowInfo, WindowKind, WindowMove,
+    Animation, AppId, Command, Config, Display, DisplayId, Engine, Event, FocusedWindow, Pin,
+    Platform, Point, Rect, Resize, Scope, WindowId, WindowInfo, WindowKind, WindowMove,
 };
 
 const SCREEN: Rect = Rect::new(0.0, 0.0, 1000.0, 800.0);
@@ -28,6 +28,8 @@ struct Fake {
     /// Behave like a real window: a position-only move keeps the size, and a
     /// window can't be sized past the screen's right edge.
     real_sizes: bool,
+    /// Keep-on-top requests, in order.
+    pins: Vec<(u64, Pin)>,
 }
 
 impl Fake {
@@ -115,6 +117,10 @@ impl Platform for Fake {
     fn focus(&mut self, window: WindowId) {
         self.focused = Some(window.0);
         self.focus_calls.push(window.0);
+    }
+
+    fn pin(&mut self, window: WindowId, pin: Pin) {
+        self.pins.push((window.0, pin));
     }
 
     fn close(&mut self, window: WindowId) {
@@ -887,4 +893,47 @@ fn full_width_takes_effect_on_the_first_press_while_sliding() {
         Some(spool_core::ColumnWidth::Fraction(1.0)),
         "still full width, so a second press goes back"
     );
+}
+
+impl World {
+    /// Floats a window with `toggle-float`, as if it had focus.
+    fn float(&mut self, id: u64) {
+        self.os.focused = Some(id);
+        self.command(Command::ToggleFloat);
+    }
+}
+
+#[test]
+fn the_floating_key_brings_floated_windows_back_newest_first() {
+    let mut w = World::three_windows();
+    w.float(2);
+    w.float(3);
+    w.os.focused = Some(1);
+    w.command(Command::FocusFloating);
+    assert_eq!(w.os.focused, Some(3), "the last one floated");
+    w.command(Command::FocusFloating);
+    assert_eq!(w.os.focused, Some(2), "then the one before");
+    w.command(Command::FocusFloating);
+    assert_eq!(w.os.focused, Some(3), "round again");
+
+    w.float(3);
+    w.os.focused = Some(1);
+    w.command(Command::FocusFloating);
+    assert_eq!(w.os.focused, Some(2), "a window tiled again drops out");
+}
+
+#[test]
+fn pinned_floats_stay_on_top_until_tiled_or_spool_lets_go() {
+    let mut off = World::three_windows();
+    off.float(2);
+    assert!(off.os.pins.is_empty(), "pin-floats is off by default");
+
+    let mut w = World::three_windows_with("pin-floats = true");
+    w.float(2);
+    assert_eq!(w.os.pins, [(2, Pin::On)]);
+    w.float(2);
+    assert_eq!(w.os.pins, [(2, Pin::On), (2, Pin::Off)], "tiled again");
+    w.float(3);
+    w.engine.restore(&mut w.os);
+    assert_eq!(w.os.pins.last(), Some(&(3, Pin::Off)), "quitting unpins");
 }

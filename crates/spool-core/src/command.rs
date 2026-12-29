@@ -101,6 +101,9 @@ pub enum Command {
     ToggleFullWidth,
     Center,
     ToggleFloat,
+    /// Bring the windows floated with `toggle-float` to the front, one per
+    /// press, most recent first.
+    FocusFloating,
     /// Close the focused window, as its close button would.
     CloseWindow,
     MoveToNextDisplay,
@@ -125,7 +128,7 @@ pub enum Command {
 }
 
 /// Commands with a fixed name, in the order help texts list them.
-const NAMED: [(Command, &str, &str); 35] = [
+const NAMED: [(Command, &str, &str); 36] = [
     (
         Command::FocusLeft,
         "focus-left",
@@ -201,6 +204,11 @@ const NAMED: [(Command, &str, &str); 35] = [
         Command::ToggleFloat,
         "toggle-float",
         "float / tile the window",
+    ),
+    (
+        Command::FocusFloating,
+        "focus-floating",
+        "bring floated windows to the front",
     ),
     (Command::CloseWindow, "close-window", "close the window"),
     (
@@ -321,7 +329,7 @@ impl Command {
             | Command::CycleWidth
             | Command::CycleWidthBack
             | Command::ToggleFullWidth => Section::Resize,
-            Command::ToggleFloat | Command::CloseWindow => Section::Window,
+            Command::ToggleFloat | Command::FocusFloating | Command::CloseWindow => Section::Window,
             Command::Retile
             | Command::TogglePause
             | Command::ShowShortcuts

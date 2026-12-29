@@ -43,6 +43,12 @@ pub fn doctor(config: &Config, running: bool) -> Result<Vec<Check>, Report<Platf
         )
     }];
     checks.extend(tiling_settings());
+    if config.pin_floats {
+        checks.push(Check::warn(
+            "pin-floats does nothing on macOS: it doesn't let one app keep another's windows on top",
+            "use focus-floating (ctrl+opt+shift+t by default) to bring floated windows to the front",
+        ));
+    }
     checks.extend(other_window_tools());
     let inbox = Rc::new(Inbox::default());
     if running {

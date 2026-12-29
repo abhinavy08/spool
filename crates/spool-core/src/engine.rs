@@ -107,6 +107,10 @@ pub trait Platform {
     /// per frame, follows) or have stopped. A backend can hold expensive
     /// per-move setup for the whole slide. Does nothing by default.
     fn animation(&mut self, _state: Animation) {}
+
+    /// Keeps a window above all others, or stops. Does nothing by default:
+    /// macOS has no way for one app to do it to another's windows.
+    fn pin(&mut self, _window: WindowId, _pin: Pin) {}
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -193,6 +197,13 @@ const BRING_WAIT: Duration = Duration::from_secs(5);
 pub enum Animation {
     Running,
     Stopped,
+}
+
+/// See [`Platform::pin`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pin {
+    On,
+    Off,
 }
 
 /// Whether a layout pass may slide windows (when animation is on) or jumps.
@@ -316,6 +327,10 @@ pub struct Engine {
     floating: HashSet<WindowId>,
     /// Dialog-like windows the user tiled anyway with `toggle-float`.
     tile_anyway: HashSet<WindowId>,
+    /// Windows the user floated with `toggle-float`, oldest first.
+    floated: Vec<WindowId>,
+    /// Windows the backend was told to keep on top.
+    pinned: HashSet<WindowId>,
     active_display: Option<DisplayId>,
     pending_focus: Option<(WindowId, Instant)>,
     verify: HashSet<WindowId>,
@@ -344,6 +359,8 @@ impl Engine {
             windows: HashMap::new(),
             floating: HashSet::new(),
             tile_anyway: HashSet::new(),
+            floated: Vec::new(),
+            pinned: HashSet::new(),
             active_display: None,
             pending_focus: None,
             verify: HashSet::new(),
@@ -507,6 +524,7 @@ impl Engine {
     /// Applies every pending layout in one batch (or starts sliding windows there,
     /// when animation is on), steps any running animation, then focuses.
     pub fn flush<P: Platform>(&mut self, p: &mut P, now: Instant) {
+        self.sync_pins(p);
         let animate = self.config.animation_ms > 0;
         let mut moves = Vec::new();
         let mut started = false;
@@ -552,6 +570,7 @@ impl Engine {
     /// Puts every managed window fully on screen, e.g. before quitting, so none is
     /// left stranded in a parking corner.
     pub fn restore<P: Platform>(&mut self, p: &mut P) {
+        self.pinned.drain().for_each(|id| p.pin(id, Pin::Off));
         self.tracks.clear();
         if self.next_frame.take().is_some() {
             p.animation(Animation::Stopped);
@@ -586,6 +605,7 @@ impl Engine {
                 return;
             }
             Command::ToggleFloat => return self.toggle_float(p),
+            Command::FocusFloating => return self.focus_floating(p),
             Command::CloseWindow => {
                 // The window the OS has focused, so a floating one closes too.
                 let target = p.focused_window().map(|f| f.window).or_else(|| {
@@ -672,6 +692,7 @@ impl Engine {
             }
             Command::Retile
             | Command::ToggleFloat
+            | Command::FocusFloating
             | Command::CloseWindow
             | Command::MoveToNextDisplay
             | Command::MoveStripToNextDisplay
@@ -699,6 +720,7 @@ impl Engine {
         self.strips.values_mut().for_each(|s| *s = Strip::default());
         self.windows.clear();
         self.floating.clear();
+        self.floated.clear();
         self.tile_anyway.clear();
         self.verify.clear();
         self.remembered.clear();
@@ -950,11 +972,50 @@ impl Engine {
         if self.windows.contains_key(&id) {
             self.tile_anyway.remove(&id);
             self.float(p, id);
+            self.floated.push(id);
             self.focus_request = Some(id);
         } else if self.floating.remove(&id) {
+            self.floated.retain(|&w| w != id);
+            self.sync_pins(p);
             self.tile_anyway.insert(id);
             self.reconcile(p, Scope::App(focused.app));
         }
+    }
+
+    /// Brings the most recently floated window to the front; pressed again
+    /// on a floated window, the one floated before it, round and round.
+    fn focus_floating<P: Platform>(&mut self, p: &mut P) {
+        self.floated.retain(|&w| p.frame(w).is_some());
+        let n = self.floated.len();
+        let current = p
+            .focused_window()
+            .and_then(|f| self.floated.iter().position(|&w| w == f.window));
+        let next = match current {
+            Some(i) => self.floated.get((i + n - 1) % n),
+            None => self.floated.last(),
+        };
+        if let Some(&id) = next {
+            self.focus_request = Some(id);
+        }
+    }
+
+    /// Tells the backend which windows to keep on top: the floated ones
+    /// while `pin-floats` is on and Spool isn't paused.
+    fn sync_pins<P: Platform>(&mut self, p: &mut P) {
+        let want: HashSet<WindowId> = if self.config.pin_floats && self.mode != Mode::Paused {
+            self.floated.iter().copied().collect()
+        } else {
+            HashSet::new()
+        };
+        if want == self.pinned {
+            return;
+        }
+        self.pinned
+            .difference(&want)
+            .for_each(|&id| p.pin(id, Pin::Off));
+        want.difference(&self.pinned)
+            .for_each(|&id| p.pin(id, Pin::On));
+        self.pinned = want;
     }
 
     /// Takes a tiled window out of the strip and centres it on its display,
@@ -1278,6 +1339,7 @@ impl Engine {
         }
         if scope == Scope::All {
             self.floating.retain(|id| listed.contains(id));
+            self.floated.retain(|id| listed.contains(id));
             self.tile_anyway.retain(|id| listed.contains(id));
         }
     }
@@ -1343,6 +1405,8 @@ impl Engine {
 
     fn remove(&mut self, id: WindowId) {
         let display = self.display_of(id);
+        self.floated.retain(|&w| w != id);
+        self.pinned.remove(&id);
         self.windows.remove(&id);
         self.verify.remove(&id);
         self.tracks.retain(|t| t.window != id);

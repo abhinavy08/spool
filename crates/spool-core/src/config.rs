@@ -100,6 +100,9 @@ pub struct Config {
     pub focus_border: bool,
     /// Its colour, as red, green, blue.
     pub focus_border_color: [u8; 3],
+    /// Keep windows floated with `toggle-float` above the others (Windows
+    /// and Linux; macOS doesn't let one app do that to another's windows).
+    pub pin_floats: bool,
     /// Columns to arrange open windows into, left to right, at start and on
     /// `apply-layout`.
     pub layout: Vec<LayoutColumn>,
@@ -143,6 +146,10 @@ show-position = true
 # Draw a border around the active window, in the gap around it.
 focus-border = true
 focus-border-color = "#f5b43c"
+# Keep windows you float (ctrl+alt+t) on top of the others until tiled again.
+# Windows and Linux only: macOS doesn't allow it, so there use
+# ctrl+alt+shift+t to bring them to the front.
+pin-floats = false
 
 # A layout: columns, left to right, that Spool arranges open windows into when
 # it starts (and on apply-layout, ctrl+alt+shift+a). Each column takes one
@@ -207,6 +214,7 @@ focus-border-color = "#f5b43c"
 "ctrl+alt+shift+`" = "bring-previous"
 "ctrl+alt+shift+a" = "apply-layout"
 "ctrl+alt+t" = "toggle-float"
+"ctrl+alt+shift+t" = "focus-floating"
 "ctrl+alt+w" = "close-window"
 "ctrl+alt+m" = "focus-next-display"
 "ctrl+alt+n" = "move-to-next-display"
@@ -349,6 +357,9 @@ impl Config {
         if let Some(v) = raw.show_position {
             c.show_position = v;
         }
+        if let Some(v) = raw.pin_floats {
+            c.pin_floats = v;
+        }
         if let Some(v) = raw.focus_border {
             c.focus_border = v;
         }
@@ -450,6 +461,7 @@ impl Config {
             layout: Vec::new(),
             focus_border: true,
             focus_border_color: [0xf5, 0xb4, 0x3c],
+            pin_floats: false,
         }
     }
 }
@@ -508,6 +520,7 @@ struct RawConfig {
     tile_existing: Option<bool>,
     show_position: Option<bool>,
     focus_border: Option<bool>,
+    pin_floats: Option<bool>,
     focus_border_color: Option<String>,
     apps: Option<HashMap<String, RawAppRule>>,
     layout: Option<Vec<RawLayoutColumn>>,

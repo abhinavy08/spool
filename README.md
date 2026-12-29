@@ -178,6 +178,7 @@ The shortcut list (`ctrl+alt+/`) groups them the same way.
 | Keys | Action |
 | --- | --- |
 | `t` | float / re-tile this window (floating windows are left alone) |
+| `shift+t` | bring the windows you floated to the front (again: the one before) |
 | `w` | close the window (like its close button; the app may ask to save) |
 
 **Apps**: your own keys to jump to a particular app (see [App keys](#app-keys)).
@@ -200,6 +201,22 @@ The shortcut list (`ctrl+alt+/`) groups them the same way.
 - Resize a window by hand and its column keeps the new width.
 - Drag a tiled window and it snaps back when you let go. Float it with `t` to
   move it freely.
+
+### Floating windows
+
+A window you float with `t` stays where you put it on screen while the strip
+scrolls under it. Focusing a tiled window puts that window in front, so the
+floating one can end up behind it; `shift+t` brings it back to the front.
+With several floated windows, each press goes to the one floated before.
+
+This makes dragging between apps easy: float Finder, go to the app you want
+to drop into, press `shift+t`, and drag from Finder onto the part of the app
+that shows around it (the app you drop onto doesn't need focus).
+
+On Windows and Linux, `pin-floats = true` keeps floated windows above all
+others until you tile them again or Spool quits. macOS doesn't let one app keep
+another's windows on top, so the setting does nothing there (`spool doctor`
+says so); use `shift+t` instead.
 
 ### Dialogs and picture-in-picture
 
@@ -260,6 +277,7 @@ defaults and shows what's wrong.
 | `show-position` | `true` | flash the overview after moving between columns |
 | `focus-border` | `true` | draw a border around the active window |
 | `focus-border-color` | `"#f5b43c"` | its colour |
+| `pin-floats` | `false` | keep floated windows on top (Windows and Linux) |
 
 `ignored-apps` takes the app's identifier, not its display name:
 
@@ -400,7 +418,7 @@ ignored-apps = ["com.apple.calculator"]
   `focus-previous`, `move-left`, `move-right`, `move-up`,
   `move-down`, `consume-into-left`, `expel`, `grow-width`, `shrink-width`,
   `grow-height`, `shrink-height`, `cycle-width`,
-  `cycle-width-back`, `toggle-full-width`, `center`, `toggle-float`, `close-window`, `bring-previous`, `apply-layout`,
+  `cycle-width-back`, `toggle-full-width`, `center`, `toggle-float`, `focus-floating`, `close-window`, `bring-previous`, `apply-layout`,
   `focus-next-display`, `move-to-next-display`, `move-strip-to-next-display`, `retile`, `toggle-pause`, `toggle-overview`, `show-shortcuts`,
   `open-config`, `reload-config`, `quit`.
 - A wrong key or action name gives a clear error, and `spool check-config`

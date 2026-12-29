@@ -19,7 +19,7 @@ use std::time::Instant;
 
 use error_stack::Report;
 use spool_core::{
-    AppId, Display, DisplayId, Event, FocusedWindow, Key, KeyCombo, Modifiers, Platform, Rect,
+    AppId, Display, DisplayId, Event, FocusedWindow, Key, KeyCombo, Modifiers, Pin, Platform, Rect,
     Resize, Scope, WindowId, WindowInfo, WindowKind, WindowMove,
 };
 use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, LRESULT, RECT, WPARAM};
@@ -541,6 +541,28 @@ impl Platform for WinBackend {
                 );
                 _ = SetForegroundWindow(hwnd);
             }
+        }
+    }
+
+    fn pin(&mut self, window: WindowId, pin: Pin) {
+        let after = match pin {
+            Pin::On => HWND_TOPMOST,
+            Pin::Off => HWND_NOTOPMOST,
+        };
+        // SAFETY: changes only the window's z-order (no move, size or focus);
+        // a stale handle fails harmlessly.
+        if let Err(e) = unsafe {
+            SetWindowPos(
+                hwnd(window),
+                Some(after),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            )
+        } {
+            tracing::warn!(?window, ?pin, "couldn't change keep-on-top: {e}");
         }
     }
 
