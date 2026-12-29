@@ -488,3 +488,7 @@ normally and never notice.
 - Hovering at a screen edge doesn't peek at the next column: that needs global
   mouse-move monitoring, which wakes Spool on every pointer movement. Click the
   1px sliver instead.
+
+## License
+
+MIT, see [LICENSE](LICENSE).
