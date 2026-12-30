@@ -496,7 +496,9 @@ height = 0.5       # half by half the screen, centred
 window of the app opens at `width` x `height` (either can be left out to keep
 the app's own), centred; after that it's yours to move and resize. Windows
 already open when Spool starts are left alone. Floating a window by hand with
-`ctrl+alt+t` uses the same size. Adding `float = true` to an app that has
+`ctrl+alt+t` uses the same size, and `ctrl+alt+t` on one of the app's floating
+windows tiles that window (until it closes; the app's new windows still
+float). To tile the app for good, remove `float = true` and save. Adding `float = true` to an app that has
 tiled windows takes them out of the strip on reload, at that size.
 
 ### Per-display widths

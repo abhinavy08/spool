@@ -515,7 +515,9 @@ impl Engine {
         let ignored: Vec<WindowId> = self
             .windows
             .iter()
-            .filter(|(_, m)| self.config.is_floating_app(&m.app_name))
+            .filter(|(id, m)| {
+                self.config.is_floating_app(&m.app_name) && !self.tile_anyway.contains(id)
+            })
             .map(|(&id, _)| id)
             .collect();
         self.to_float.extend(ignored);
@@ -1288,8 +1290,11 @@ impl Engine {
             self.float(p, id);
             self.floated.push(floated);
             self.focus_request = Some(id);
-        } else if self.floating.remove(&id) {
+        } else if self.floating.remove(&id) || self.floated.iter().any(|f| f.id == id) {
+            // Floated by hand, as a dialog, or by its app's `float` rule:
+            // this window tiles from now on, until it closes.
             self.floated.retain(|f| f.id != id);
+            self.stowed.retain(|&(w, _)| w != id);
             self.sync_pins(p);
             self.tile_anyway.insert(id);
             self.reconcile(p, Scope::App(focused.app));
@@ -1701,7 +1706,7 @@ impl Engine {
             if self.floating.contains(&id) {
                 continue;
             }
-            if self.config.is_floating_app(&info.app_name) {
+            if self.config.is_floating_app(&info.app_name) && !self.tile_anyway.contains(&id) {
                 if self.placed.insert(id) && info.kind == WindowKind::Normal {
                     self.floated.push(Floated::new(&info));
                     self.place_new_floating(p, &info);

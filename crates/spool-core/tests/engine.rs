@@ -1242,3 +1242,30 @@ fn the_switcher_list_starts_with_the_last_window_and_reaches_everything() {
     assert_eq!(w.os.focused, Some(4));
     assert_eq!(w.order(), [4]);
 }
+
+#[test]
+fn t_tiles_a_window_its_app_rule_floats_and_it_stays_tiled() {
+    let rule = "[apps.app4]\nfloat = true";
+    let mut w = World::three_windows_with(rule);
+    w.os.windows
+        .insert(8, (4, Rect::new(100.0, 100.0, 300.0, 200.0)));
+    w.send(Event::WindowsChanged(Scope::App(AppId(4))));
+    assert!(!w.order().contains(&8), "floats by its rule");
+
+    w.float(8);
+    assert!(w.order().contains(&8), "t tiles it");
+    w.send(Event::WindowsChanged(Scope::App(AppId(4))));
+    w.engine
+        .set_config(Config::parse(rule).unwrap_or_else(|e| unreachable!("{e}")));
+    w.engine.flush(&mut w.os, Instant::now());
+    assert!(
+        w.order().contains(&8),
+        "and stays tiled through updates and reloads"
+    );
+
+    // The app's new windows still float.
+    w.os.windows
+        .insert(9, (4, Rect::new(100.0, 100.0, 300.0, 200.0)));
+    w.send(Event::WindowsChanged(Scope::App(AppId(4))));
+    assert!(!w.order().contains(&9));
+}
