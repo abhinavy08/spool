@@ -5,7 +5,8 @@ use std::time::{Duration, Instant};
 
 use spool_core::{
     Animation, AppId, Command, Config, Display, DisplayId, Engine, Event, FocusedWindow, Pin,
-    Platform, Point, Rect, Resize, Scope, WindowId, WindowInfo, WindowKind, WindowMove,
+    Platform, Point, Rect, Resize, Scope, Session, SessionColumn, SessionDisplay, SessionWindow,
+    SessionWorkspace, WindowId, WindowInfo, WindowKind, WindowMove,
 };
 
 const SCREEN: Rect = Rect::new(0.0, 0.0, 1000.0, 800.0);
@@ -1095,5 +1096,75 @@ fn a_window_taken_to_another_workspace_is_followed_and_found_again() {
         w.engine.status().workspace,
         (1, 1),
         "closing it empties its workspace"
+    );
+}
+
+/// A fresh engine on the same windows, as after quitting and starting Spool.
+fn restart(os: &mut Fake, session: Session) -> Engine {
+    let config = Config::parse("gap = 10\npadding = 0").unwrap_or_else(|e| unreachable!("{e}"));
+    let mut engine = Engine::new(config);
+    engine.set_session(session);
+    engine.handle(os, Event::Started, Instant::now());
+    engine.flush(os, Instant::now());
+    engine
+}
+
+fn order_of(engine: &Engine) -> Vec<u64> {
+    engine
+        .strip(DisplayId(1))
+        .map(|s| s.windows().map(|w| w.0).collect())
+        .unwrap_or_default()
+}
+
+#[test]
+fn a_restart_puts_columns_and_workspaces_back() {
+    let mut w = World::three_windows();
+    w.os.focused = Some(3);
+    w.send(Event::FocusChanged);
+    w.command(Command::MoveLeft);
+    w.os.focused = Some(1);
+    w.send(Event::FocusChanged);
+    w.command(Command::MoveToWorkspaceDown);
+    w.command(Command::FocusWorkspaceUp);
+    assert_eq!(w.order(), [3, 2]);
+
+    let saved = Session::from_toml(&w.engine.session().to_toml());
+    let mut engine = restart(&mut w.os, saved);
+    assert_eq!(order_of(&engine), [3, 2], "the same order");
+    assert_eq!(engine.status().workspace, (1, 2), "and the workspace below");
+    assert!(!w.os.on_screen(1), "parked there");
+    engine.handle(
+        &mut w.os,
+        Event::Command(Command::FocusWorkspaceDown),
+        Instant::now(),
+    );
+    assert_eq!(order_of(&engine), [1]);
+}
+
+#[test]
+fn a_window_that_is_gone_is_replaced_by_one_of_its_app() {
+    let mut w = World::three_windows();
+    let column = |id, app: &str| SessionColumn {
+        width: 0.5,
+        pixels: false,
+        windows: vec![SessionWindow {
+            id,
+            app: app.to_owned(),
+        }],
+    };
+    let saved = Session {
+        displays: vec![SessionDisplay {
+            name: "Screen 1".to_owned(),
+            active: 0,
+            workspaces: vec![SessionWorkspace {
+                columns: vec![column(3, "app3"), column(99, "app2")],
+            }],
+        }],
+    };
+    let engine = restart(&mut w.os, saved);
+    assert_eq!(
+        order_of(&engine),
+        [3, 2, 1],
+        "2 stands in for 99; 1 follows"
     );
 }

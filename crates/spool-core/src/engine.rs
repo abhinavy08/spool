@@ -14,6 +14,7 @@ use crate::command::Command;
 use crate::config::Config;
 use crate::geometry::{AppId, Display, DisplayId, Point, Rect, WindowId};
 use crate::layout::{Direction, Span};
+use crate::session::{Session, SessionColumn, SessionDisplay, SessionWindow, SessionWorkspace};
 use crate::strip::{ColumnWidth, Focus, Slot, Strip};
 
 /// Our own moves echo back as move/resize events, late. Wait this long after the
@@ -384,6 +385,10 @@ pub struct Engine {
     hidden: HashMap<DisplayId, Hidden>,
     /// Windows of a workspace just switched away from, and where to park them.
     to_park: Vec<(WindowId, Rect)>,
+    /// The last run's arrangement, used once by the first scan.
+    restore_hint: Option<Session>,
+    /// Something changed that a saved session should know about.
+    session_changed: bool,
     /// What the backend calls each display, for `[displays]` rules.
     display_names: HashMap<DisplayId, String>,
     /// Windows of floating apps already seen, so each is sized only when it
@@ -424,6 +429,8 @@ impl Engine {
             pinned: HashSet::new(),
             display_names: HashMap::new(),
             hidden: HashMap::new(),
+            restore_hint: None,
+            session_changed: false,
             to_park: Vec::new(),
             placed: HashSet::new(),
             to_float: Vec::new(),
@@ -1430,7 +1437,7 @@ impl Engine {
     /// First scan: keep the user's left-to-right order and widths.
     fn discover<P: Platform>(&mut self, p: &mut P, existing: Existing) {
         let s = self.config.layout_settings();
-        let mut by_display: HashMap<DisplayId, Vec<WindowInfo>> = HashMap::new();
+        let mut tileable: Vec<WindowInfo> = Vec::new();
         for info in p.windows(Scope::All) {
             if existing == Existing::Leave {
                 self.floating.insert(info.id);
@@ -1440,14 +1447,24 @@ impl Engine {
                 if info.kind == WindowKind::Normal {
                     self.floated.push((info.id, info.app_name.clone()));
                 }
-            } else if !self.windows.contains_key(&info.id)
-                && !self.config.is_floating_app(&info.app_name)
-            {
-                by_display
-                    .entry(self.display_for(&info.frame))
-                    .or_default()
-                    .push(info);
+            } else if !self.windows.contains_key(&info.id) {
+                tileable.push(info);
             }
+        }
+        if let Some(session) = self
+            .restore_hint
+            .take()
+            .filter(|_| self.config.restore_session)
+        {
+            tileable.sort_by(|a, b| a.frame.x.total_cmp(&b.frame.x));
+            self.restore_session(&session, &mut tileable);
+        }
+        let mut by_display: HashMap<DisplayId, Vec<WindowInfo>> = HashMap::new();
+        for info in tileable {
+            by_display
+                .entry(self.display_for(&info.frame))
+                .or_default()
+                .push(info);
         }
         for (d, mut infos) in by_display {
             let Some(area) = self.display(d).map(|d| d.area) else {
@@ -1627,6 +1644,164 @@ impl Engine {
         {
             strip.focus(id);
             self.mark(d, View::Reveal);
+        }
+    }
+
+    // ---- sessions ----
+
+    /// The arrangement to put windows back into at start (before `Started`).
+    pub fn set_session(&mut self, session: Session) {
+        self.restore_hint = Some(session);
+    }
+
+    /// Whether anything worth saving changed since the last call.
+    pub fn take_session_changed(&mut self) -> bool {
+        mem::take(&mut self.session_changed)
+    }
+
+    /// Every display's workspaces, top to bottom, for saving.
+    pub fn session(&self) -> Session {
+        let workspace = |strip: &Strip| SessionWorkspace {
+            columns: strip
+                .columns()
+                .iter()
+                .map(|c| {
+                    let (width, pixels) = match c.width() {
+                        ColumnWidth::Fraction(f) => (f, false),
+                        ColumnWidth::Pixels(px) => (px, true),
+                    };
+                    SessionColumn {
+                        width,
+                        pixels,
+                        windows: c
+                            .windows()
+                            .iter()
+                            .filter_map(|id| {
+                                let m = self.windows.get(id)?;
+                                Some(SessionWindow {
+                                    id: id.0,
+                                    app: m.app_name.clone(),
+                                })
+                            })
+                            .collect(),
+                    }
+                })
+                .collect(),
+        };
+        let displays = self
+            .displays
+            .iter()
+            .filter_map(|display| {
+                let active = self.strips.get(&display.id)?;
+                let hidden = self.hidden.get(&display.id);
+                let above = hidden.map_or(&[][..], |h| &h.above[..]);
+                let below = hidden.map_or(&[][..], |h| &h.below[..]);
+                Some(SessionDisplay {
+                    name: self
+                        .display_names
+                        .get(&display.id)
+                        .cloned()
+                        .unwrap_or_default(),
+                    active: above.len(),
+                    workspaces: above
+                        .iter()
+                        .chain(std::iter::once(active))
+                        .chain(below)
+                        .map(workspace)
+                        .collect(),
+                })
+            })
+            .collect();
+        Session { displays }
+    }
+
+    /// Rebuilds the last run's workspaces from the windows open now, taking
+    /// them out of `free`: the same window where its app kept running, else
+    /// another window of the same app.
+    fn restore_session(&mut self, session: &Session, free: &mut Vec<WindowInfo>) {
+        let live: HashSet<u64> = session
+            .displays
+            .iter()
+            .flat_map(|d| &d.workspaces)
+            .flat_map(|w| &w.columns)
+            .flat_map(|c| &c.windows)
+            .filter(|sw| free.iter().any(|i| i.id.0 == sw.id && i.app_name == sw.app))
+            .map(|sw| sw.id)
+            .collect();
+        let mut used: HashSet<DisplayId> = HashSet::new();
+        for (index, saved) in session.displays.iter().enumerate() {
+            let by_name = self.displays.iter().find(|d| {
+                !used.contains(&d.id)
+                    && self
+                        .display_names
+                        .get(&d.id)
+                        .is_some_and(|n| *n == saved.name)
+            });
+            let Some(d) = by_name
+                .or_else(|| self.displays.get(index).filter(|d| !used.contains(&d.id)))
+                .map(|d| d.id)
+            else {
+                continue;
+            };
+            used.insert(d);
+            let mut strips: Vec<(usize, Strip)> = Vec::new();
+            for (w, workspace) in saved.workspaces.iter().enumerate() {
+                let mut strip = Strip::default();
+                for column in &workspace.columns {
+                    let mut anchor: Option<WindowId> = None;
+                    for sw in &column.windows {
+                        let same = free
+                            .iter()
+                            .position(|i| i.id.0 == sw.id && i.app_name == sw.app);
+                        let Some(pos) = same.or_else(|| {
+                            free.iter()
+                                .position(|i| i.app_name == sw.app && !live.contains(&i.id.0))
+                        }) else {
+                            continue;
+                        };
+                        let info = free.remove(pos);
+                        match anchor {
+                            None => {
+                                strip.insert(
+                                    info.id,
+                                    column.column_width(),
+                                    Slot::End,
+                                    Focus::Keep,
+                                );
+                                anchor = Some(info.id);
+                            }
+                            Some(a) => _ = strip.stack_onto(info.id, a, Focus::Keep),
+                        }
+                        self.windows.insert(info.id, Managed::new(&info));
+                    }
+                }
+                if !strip.is_empty() {
+                    strips.push((w, strip));
+                }
+            }
+            let Some(active) = strips
+                .iter()
+                .position(|(w, _)| *w >= saved.active)
+                .or(strips.len().checked_sub(1))
+            else {
+                continue;
+            };
+            let mut strips: Vec<Strip> = strips.into_iter().map(|(_, s)| s).collect();
+            let below = strips.split_off(active + 1);
+            let Some(current) = strips.pop() else {
+                continue;
+            };
+            for strip in strips.iter().chain(&below) {
+                self.park(d, strip);
+            }
+            self.strips.insert(d, current);
+            self.hidden.insert(
+                d,
+                Hidden {
+                    above: strips,
+                    below,
+                },
+            );
         }
     }
 
@@ -1833,6 +2008,7 @@ impl Engine {
     /// Queues a layout pass. Merged passes reveal if either does, and jump if
     /// either does.
     fn mark_with(&mut self, d: DisplayId, pass: Pass) {
+        self.session_changed = true;
         let entry = self.dirty.entry(d).or_insert(pass);
         if pass.view == View::Reveal {
             entry.view = View::Reveal;

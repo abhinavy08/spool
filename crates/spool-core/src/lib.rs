@@ -30,6 +30,7 @@ mod engine;
 mod geometry;
 mod keys;
 mod layout;
+mod session;
 mod strip;
 
 pub use command::{ColumnNumber, Command, Section};
@@ -41,4 +42,5 @@ pub use engine::{
 pub use geometry::{AppId, Display, DisplayId, Point, Rect, Size, WindowId};
 pub use keys::{Key, KeyCombo, Modifiers};
 pub use layout::{Direction, FocusMode, LayoutSettings, Placement, Span};
+pub use session::{Session, SessionColumn, SessionDisplay, SessionWindow, SessionWorkspace};
 pub use strip::{Column, ColumnWidth, Focus, Slot, Strip};

@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use spool_core::{
     Command, Config, Engine, Event, Key, KeyCombo, Modifiers, Platform, Rect, Resize, Scope,
-    Status, WindowId, WindowKind, WindowMove,
+    Session, Status, WindowId, WindowKind, WindowMove,
 };
 
 use crate::config_file;
@@ -130,6 +130,8 @@ pub struct Setup {
     /// Found before start-up, e.g. a config file that doesn't parse.
     pub config_problem: Option<String>,
     pub first_run: FirstRun,
+    /// Where the arrangement is saved between runs; `None` saves nothing.
+    pub session_path: Option<PathBuf>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -180,12 +182,63 @@ pub struct App<B: Backend> {
     tray: Option<Tray>,
     first_run: FirstRun,
     health: Health,
+    session: SessionFile,
+}
+
+/// The saved arrangement: written a moment after things change, and only
+/// when it differs from what's on disk.
+struct SessionFile {
+    path: Option<PathBuf>,
+    written: String,
+    save_at: Option<Instant>,
+}
+
+/// How long after a change the session is saved, so a burst of moves costs
+/// one write.
+const SAVE_AFTER: std::time::Duration = std::time::Duration::from_secs(2);
+
+impl SessionFile {
+    fn load(path: Option<PathBuf>) -> (SessionFile, Option<Session>) {
+        let text = path
+            .as_ref()
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .unwrap_or_default();
+        let session = (!text.is_empty()).then(|| Session::from_toml(&text));
+        (
+            SessionFile {
+                path,
+                written: text,
+                save_at: None,
+            },
+            session,
+        )
+    }
+
+    fn save(&mut self, session: &Session) {
+        self.save_at = None;
+        let Some(path) = &self.path else {
+            return;
+        };
+        let text = session.to_toml();
+        if text == self.written {
+            return;
+        }
+        match std::fs::write(path, &text) {
+            Ok(()) => self.written = text,
+            Err(e) => tracing::warn!(path = %path.display(), "couldn't save the session: {e}"),
+        }
+    }
 }
 
 impl<B: Backend> App<B> {
     pub fn new(backend: B, setup: Setup) -> Self {
+        let (session, saved) = SessionFile::load(setup.session_path);
+        let mut engine = Engine::new(setup.config);
+        if let Some(saved) = saved {
+            engine.set_session(saved);
+        }
         let mut app = App {
-            engine: Engine::new(setup.config),
+            engine,
             backend,
             config_path: setup.config_path,
             problems: Problems {
@@ -201,6 +254,7 @@ impl<B: Backend> App<B> {
             tray: None,
             first_run: setup.first_run,
             health: Health::Fine,
+            session,
         };
         app.apply_input_config();
         app
@@ -258,6 +312,7 @@ impl<B: Backend> App<B> {
             self.engine.next_wakeup(),
             self.overlay.map(|(_, until)| until),
             self.map.map(|(_, until)| until),
+            self.session.save_at,
         ]
         .into_iter()
         .flatten()
@@ -270,7 +325,16 @@ impl<B: Backend> App<B> {
     }
 
     /// Puts every window back on screen before exiting.
+    /// Saves the arrangement, unless paused (which forgets it on purpose).
+    fn save_session(&mut self) {
+        self.session.save_at = None;
+        if !self.engine.status().paused {
+            self.session.save(&self.engine.session());
+        }
+    }
+
     pub fn shutdown(&mut self) {
+        self.save_session();
         if self.health == Health::Fine {
             self.backend.hide_overlay();
             self.backend.hide_map();
@@ -363,6 +427,12 @@ impl<B: Backend> App<B> {
 
     /// Overlay timeouts, the overview, warnings and the tray, once per pass.
     fn after_pass(&mut self, now: Instant, moved: bool) {
+        if self.engine.take_session_changed() && self.session.save_at.is_none() {
+            self.session.save_at = Some(now + SAVE_AFTER);
+        }
+        if self.session.save_at.is_some_and(|t| t <= now) {
+            self.save_session();
+        }
         if self.overlay.is_some_and(|(_, until)| until <= now) {
             self.overlay = None;
             self.backend.hide_overlay();
@@ -835,6 +905,7 @@ mod tests {
             config_path: None,
             config_problem: None,
             first_run: FirstRun::No,
+            session_path: None,
         };
         let mut app = App::new(screen, setup);
         let flow = app.guarded(|_| panic!("a bug"));
@@ -859,6 +930,7 @@ mod tests {
             config_path: None,
             config_problem: None,
             first_run: FirstRun::No,
+            session_path: None,
         };
         let mut app = App::new(screen, setup);
         let now = Instant::now();
@@ -889,6 +961,7 @@ mod tests {
             config_path: None,
             config_problem: None,
             first_run: FirstRun::No,
+            session_path: None,
         };
         let mut app = App::new(screen, setup);
         let now = Instant::now();

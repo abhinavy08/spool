@@ -98,6 +98,8 @@ pub struct Config {
     pub animation_ms: u32,
     /// Tile the windows already open at start, or only new ones.
     pub tile_existing: bool,
+    /// Put windows back where they were when Spool last ran.
+    pub restore_session: bool,
     /// Briefly show the position in the strip after moving around.
     pub show_position: bool,
     /// Per-app rules, keyed by lowercase app id.
@@ -154,6 +156,9 @@ new-window = "after-focused"
 animation-ms = 0
 # Tile the windows already open when Spool starts; false tiles only new ones.
 tile-existing = true
+# Put windows back in the columns and workspaces they had when Spool last ran
+# (the startup layout still applies on top).
+restore-session = true
 # Show a map of the strip for a moment after moving around (ctrl+alt+o keeps it up).
 show-position = true
 # Draw a border around the active window, in the gap around it.
@@ -412,6 +417,9 @@ impl Config {
             }
             c.animation_ms = v;
         }
+        if let Some(v) = raw.restore_session {
+            c.restore_session = v;
+        }
         if let Some(v) = raw.tile_existing {
             c.tile_existing = v;
         }
@@ -517,6 +525,7 @@ impl Config {
             new_window: Slot::AfterFocused,
             animation_ms: 0,
             tile_existing: true,
+            restore_session: true,
             show_position: true,
             apps: HashMap::new(),
             app_keys: HashMap::new(),
@@ -592,6 +601,7 @@ struct RawConfig {
     new_window: Option<String>,
     animation_ms: Option<u32>,
     tile_existing: Option<bool>,
+    restore_session: Option<bool>,
     show_position: Option<bool>,
     focus_border: Option<bool>,
     pin_floats: Option<bool>,

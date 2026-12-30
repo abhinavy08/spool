@@ -217,6 +217,17 @@ back. A notice says which floor you're on.
 Workspaces are Spool's own, inside one macOS Space or Windows virtual desktop,
 so switching is instant and needs no system settings.
 
+### Restarting Spool
+
+Spool saves the arrangement (each display's workspaces, columns, widths and
+which window is where) a couple of seconds after it changes, and when it
+quits. The next start puts windows back: the same window where its app kept
+running, otherwise another window of the same app; anything new joins the end.
+The startup `[[layout]]`, if you have one, still applies on top. The file is
+`session.toml` in Spool's state folder (`~/Library/Application Support/spool`,
+`%LOCALAPPDATA%\spool`, `~/.local/state/spool`); `restore-session = false`
+turns it off. Nothing is written while nothing changes.
+
 ### Floating windows
 
 A window you float with `t` stays where you put it on screen while the strip
@@ -294,6 +305,7 @@ defaults and shows what's wrong.
 | `show-position` | `true` | flash the overview after moving between columns |
 | `focus-border` | `true` | draw a border around the active window |
 | `focus-border-color` | `"#f5b43c"` | its colour |
+| `restore-session` | `true` | put windows back in their columns and workspaces when Spool starts again |
 | `pin-floats` | `false` | keep floating windows on top (Windows and Linux) |
 
 `ignored-apps` takes the app's identifier, not its display name:

@@ -110,6 +110,7 @@ fn run() -> Result<(), Report<CliError>> {
         config_path: path,
         config_problem,
         first_run: config_file::first_run(),
+        session_path: config_file::state_dir().map(|dir| dir.join("session.toml")),
     })
     .change_context(CliError::Start)
 }
