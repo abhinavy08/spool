@@ -7,7 +7,7 @@ license.workspace = true
 [dependencies]
 ctrlc = { version = "3.5.4", features = ["termination"] }
 error-stack = "0.8.0"
-spool-core = { version = "0.1.0", path = "../spool-core" }
+spool-core = { version = "0.2.0", path = "../spool-core" }
 thiserror = "2.0.27"
 tracing = "0.1.45"
 tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }

@@ -42,7 +42,6 @@ use self::chrome::{MenuBar, OverlayPanel};
 use self::sys::*;
 use super::PlatformError;
 use crate::app::{App, Flow, Setup};
-use crate::scene::Slot;
 use crate::ui::{Anchor, MenuEntry, Overlay, Tray};
 
 pub use self::doctor::doctor;
@@ -509,7 +508,7 @@ pub fn preview_ui() -> Result<(), Report<PlatformError>> {
         screen.width,
         screen.height - 40.0,
     );
-    let sheets = chrome::ScenePanel::new(mtm, Rc::new(Inbox::default()), Slot::Panel);
+    let sheets = chrome::ScenePanel::new(mtm, Rc::new(Inbox::default()), crate::scene::Slot::Panel);
     let shortcuts = crate::ui::Shortcuts::new(&config);
     sheets.show(&crate::sheet::sheet(&shortcuts, below_menu_bar, 1.0, true));
     pump_events(mtm, 4.0);
@@ -556,7 +555,7 @@ pub fn preview_ui() -> Result<(), Report<PlatformError>> {
     )
     .with_titles(title_of);
     let map = map.scene();
-    let map_panel = chrome::ScenePanel::new(mtm, inbox.clone(), Slot::Map);
+    let map_panel = chrome::ScenePanel::new(mtm, inbox.clone(), crate::scene::Slot::Map);
     map_panel.show(&map);
     // And the pill that flashes up after moving around.
     let glance = crate::minimap::Minimap::new(
@@ -565,7 +564,7 @@ pub fn preview_ui() -> Result<(), Report<PlatformError>> {
         1.0,
     )
     .with_titles(title_of);
-    let pill = chrome::ScenePanel::new(mtm, Rc::new(Inbox::default()), Slot::Hints);
+    let pill = chrome::ScenePanel::new(mtm, Rc::new(Inbox::default()), crate::scene::Slot::Hints);
     pill.show(&glance.scene());
     // The active-window border, around a made-up window.
     let border = chrome::BorderPanel::new(mtm);
@@ -581,7 +580,8 @@ pub fn preview_ui() -> Result<(), Report<PlatformError>> {
     border.hide();
     // The hint bar, as when ctrl+opt are held for a moment.
     if let Some(bar) = crate::hints::scene(&shortcuts, below_menu_bar, 1.0) {
-        let hints = chrome::ScenePanel::new(mtm, Rc::new(Inbox::default()), Slot::Hints);
+        let hints =
+            chrome::ScenePanel::new(mtm, Rc::new(Inbox::default()), crate::scene::Slot::Hints);
         hints.show(&bar);
         pump_events(mtm, 4.0);
     }
