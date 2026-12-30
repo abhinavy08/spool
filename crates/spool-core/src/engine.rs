@@ -328,8 +328,8 @@ pub struct Engine {
     /// Dialog-like windows the user tiled anyway with `toggle-float`.
     tile_anyway: HashSet<WindowId>,
     /// Windows floated by hand (`toggle-float`) or by an app's `float` rule,
-    /// oldest first: what `focus-floating` cycles through.
-    floated: Vec<WindowId>,
+    /// oldest first, with their app: what `focus-floating` cycles through.
+    floated: Vec<(WindowId, String)>,
     /// Windows the backend was told to keep on top.
     pinned: HashSet<WindowId>,
     /// Windows of floating apps already seen, so each is sized only when it
@@ -523,7 +523,7 @@ impl Engine {
             Event::DisplaysChanged => self.refresh_displays(p),
             Event::Command(command) => self.command(p, command),
             Event::FocusWindow(id) => self.focus_window(id),
-            Event::FocusApp(app) => self.focus_app(&app),
+            Event::FocusApp(app) => self.focus_app(p, &app),
             Event::BringApp(app) => self.bring_app(app, now),
             Event::Scroll { delta, at } => self.scroll(delta, at, now),
             Event::Tick => self.tick(p, now),
@@ -534,10 +534,10 @@ impl Engine {
     /// when animation is on), steps any running animation, then focuses.
     pub fn flush<P: Platform>(&mut self, p: &mut P, now: Instant) {
         for id in mem::take(&mut self.to_float) {
-            if self.windows.contains_key(&id) {
+            if let Some(app) = self.windows.get(&id).map(|m| m.app_name.clone()) {
                 self.float_out(p, id);
                 self.placed.insert(id);
-                self.floated.push(id);
+                self.floated.push((id, app));
             }
         }
         self.sync_pins(p);
@@ -933,14 +933,17 @@ impl Engine {
         all[split..].iter().chain(&all[..split]).copied().collect()
     }
 
-    /// Whether any of an app's windows is tiled.
+    /// Whether any of an app's windows is tiled or floating.
     pub fn has_windows_of(&self, app: &str) -> bool {
         self.windows
             .values()
-            .any(|m| m.app_name.eq_ignore_ascii_case(app))
+            .map(|m| &m.app_name)
+            .chain(self.floated.iter().map(|(_, a)| a))
+            .any(|a| a.eq_ignore_ascii_case(app))
     }
 
-    fn focus_app(&mut self, app: &str) {
+    /// The app's next tiled window, else its floating ones in turn.
+    fn focus_app<P: Platform>(&mut self, p: &mut P, app: &str) {
         let target = self.windows_from_focus().into_iter().find(|id| {
             self.windows
                 .get(id)
@@ -948,6 +951,17 @@ impl Engine {
         });
         if let Some(target) = target {
             self.focus_window(target);
+            return;
+        }
+        let floating: Vec<WindowId> = self
+            .floated
+            .iter()
+            .filter(|(_, a)| a.eq_ignore_ascii_case(app))
+            .map(|(w, _)| *w)
+            .filter(|&w| p.frame(w).is_some())
+            .collect();
+        if let Some(id) = self.next_floating(p, &floating) {
+            self.focus_request = Some(id);
         }
     }
 
@@ -986,13 +1000,13 @@ impl Engine {
             return;
         };
         let id = focused.window;
-        if self.windows.contains_key(&id) {
+        if let Some(app) = self.windows.get(&id).map(|m| m.app_name.clone()) {
             self.tile_anyway.remove(&id);
             self.float(p, id);
-            self.floated.push(id);
+            self.floated.push((id, app));
             self.focus_request = Some(id);
         } else if self.floating.remove(&id) {
-            self.floated.retain(|&w| w != id);
+            self.floated.retain(|(w, _)| *w != id);
             self.sync_pins(p);
             self.tile_anyway.insert(id);
             self.reconcile(p, Scope::App(focused.app));
@@ -1002,25 +1016,30 @@ impl Engine {
     /// Brings the most recently floated window to the front; pressed again
     /// on a floated window, the one floated before it, round and round.
     fn focus_floating<P: Platform>(&mut self, p: &mut P) {
-        self.floated.retain(|&w| p.frame(w).is_some());
-        let n = self.floated.len();
+        self.floated.retain(|(w, _)| p.frame(*w).is_some());
+        let all: Vec<WindowId> = self.floated.iter().map(|(w, _)| *w).collect();
+        self.focus_request = self.next_floating(p, &all);
+    }
+
+    /// The window after the focused one in `ids` (newest first, round and
+    /// round), or the newest when focus is elsewhere.
+    fn next_floating<P: Platform>(&self, p: &mut P, ids: &[WindowId]) -> Option<WindowId> {
+        let n = ids.len();
         let current = p
             .focused_window()
-            .and_then(|f| self.floated.iter().position(|&w| w == f.window));
-        let next = match current {
-            Some(i) => self.floated.get((i + n - 1) % n),
-            None => self.floated.last(),
-        };
-        if let Some(&id) = next {
-            self.focus_request = Some(id);
+            .and_then(|f| ids.iter().position(|&w| w == f.window));
+        match current {
+            Some(i) => ids.get((i + n - 1) % n),
+            None => ids.last(),
         }
+        .copied()
     }
 
     /// Tells the backend which windows to keep on top: the floated ones
     /// while `pin-floats` is on and Spool isn't paused.
     fn sync_pins<P: Platform>(&mut self, p: &mut P) {
         let want: HashSet<WindowId> = if self.config.pin_floats && self.mode != Mode::Paused {
-            self.floated.iter().copied().collect()
+            self.floated.iter().map(|(w, _)| *w).collect()
         } else {
             HashSet::new()
         };
@@ -1330,7 +1349,7 @@ impl Engine {
                 // Already open: left at the size the user gave it.
                 self.placed.insert(info.id);
                 if info.kind == WindowKind::Normal {
-                    self.floated.push(info.id);
+                    self.floated.push((info.id, info.app_name.clone()));
                 }
             } else if !self.windows.contains_key(&info.id)
                 && !self.config.is_floating_app(&info.app_name)
@@ -1385,7 +1404,7 @@ impl Engine {
             }
             if self.config.is_floating_app(&info.app_name) {
                 if self.placed.insert(id) && info.kind == WindowKind::Normal {
-                    self.floated.push(id);
+                    self.floated.push((id, info.app_name.clone()));
                     self.place_new_floating(p, &info);
                 }
                 continue;
@@ -1403,7 +1422,7 @@ impl Engine {
         }
         if scope == Scope::All {
             self.floating.retain(|id| listed.contains(id));
-            self.floated.retain(|id| listed.contains(id));
+            self.floated.retain(|(id, _)| listed.contains(id));
             self.placed.retain(|id| listed.contains(id));
             self.tile_anyway.retain(|id| listed.contains(id));
         }
@@ -1470,7 +1489,7 @@ impl Engine {
 
     fn remove(&mut self, id: WindowId) {
         let display = self.display_of(id);
-        self.floated.retain(|&w| w != id);
+        self.floated.retain(|(w, _)| *w != id);
         self.pinned.remove(&id);
         self.windows.remove(&id);
         self.verify.remove(&id);

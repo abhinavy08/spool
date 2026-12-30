@@ -6,3 +6,10 @@ resolver = "3"
 edition = "2024"
 version = "0.1.0"
 license = "MIT"
+
+# Small, fast release builds: whole-program optimisation and no symbols.
+# Panics still unwind, so a bug restores every window before Spool exits.
+[profile.release]
+lto = "fat"
+codegen-units = 1
+strip = true

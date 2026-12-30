@@ -1001,3 +1001,18 @@ fn a_reload_that_floats_an_app_takes_its_windows_out_and_sizes_them() {
     w.command(Command::FocusFloating);
     assert_eq!(w.os.focused, Some(2), "and the floating key reaches it");
 }
+
+#[test]
+fn an_app_key_reaches_the_apps_floating_windows() {
+    let mut w = World::three_windows_with("[apps.app4]\nfloat = true\nkey = \"ctrl+alt+d\"");
+    w.os.windows
+        .insert(8, (4, Rect::new(0.0, 0.0, 300.0, 200.0)));
+    w.os.windows
+        .insert(9, (4, Rect::new(0.0, 0.0, 300.0, 200.0)));
+    w.send(Event::WindowsChanged(Scope::App(AppId(4))));
+    assert!(w.engine.has_windows_of("app4"));
+    w.send(Event::FocusApp("app4".to_owned()));
+    assert_eq!(w.os.focused, Some(9), "the newest");
+    w.send(Event::FocusApp("app4".to_owned()));
+    assert_eq!(w.os.focused, Some(8), "again: the other one");
+}
