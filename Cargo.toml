@@ -4,8 +4,11 @@ resolver = "3"
 
 [workspace.package]
 edition = "2024"
+# Edition 2024 needs Rust 1.85.
+rust-version = "1.85"
 version = "0.2.0"
 license = "MIT"
+repository = "https://github.com/abhinavy08/spool"
 
 # Small, fast release builds: whole-program optimisation and no symbols.
 # Panics still unwind, so a bug restores every window before Spool exits.

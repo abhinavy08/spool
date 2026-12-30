@@ -1,8 +1,18 @@
 [package]
-name = "spool-core"
+name = "spool-wm-core"
+description = "The layout engine of the Spool window manager (spool-wm); internal, its API may change in any release"
+readme = "README.md"
+keywords = ["window-manager", "tiling", "layout"]
+categories = ["gui"]
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+
+[lib]
+# Spool's own code says `spool_core`.
+name = "spool_core"
 
 [dependencies]
 bitflags = "2.13.2"

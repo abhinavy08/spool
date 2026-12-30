@@ -704,7 +704,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a45c9b37f353e2af7d6d19bee9af91fb0c46dec0cdf92fa014e882ee916cb56b"
 
 [[package]]
-name = "spool"
+name = "spool-wm"
 version = "0.2.0"
 dependencies = [
  "block2",
@@ -716,7 +716,7 @@ dependencies = [
  "objc2-app-kit",
  "objc2-foundation",
  "rustix",
- "spool-core",
+ "spool-wm-core",
  "thiserror",
  "tracing",
  "tracing-subscriber",
@@ -725,7 +725,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "spool-core"
+name = "spool-wm-core"
 version = "0.2.0"
 dependencies = [
  "bitflags",

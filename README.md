@@ -1,4 +1,4 @@
-<img src="assets/icon.png" width="96" alt="Spool icon" align="right">
+<img src="https://raw.githubusercontent.com/abhinavy08/spool/main/assets/icon.png" width="96" alt="Spool icon" align="right">
 
 # Spool
 
@@ -37,12 +37,17 @@ one extra step:
 - **Windows** SmartScreen says it "protected your PC": click *More info* →
   *Run anyway*.
 
-**Or build it** with Rust (install it from [rustup.rs](https://rustup.rs)).
-From the repository folder:
+**Or build it** with Rust (install it from [rustup.rs](https://rustup.rs)):
 
 ```sh
-cargo install --path crates/spool   # puts `spool` in ~/.cargo/bin
+cargo install spool-wm              # from crates.io; puts `spool` in ~/.cargo/bin
+cargo install --path crates/spool   # or from a checkout of this repository
 ```
+
+The package is `spool-wm` (the name `spool` was taken on crates.io); the
+command it installs is `spool`. On macOS the downloaded `Spool.app` is the
+better install: the Accessibility permission then belongs to Spool rather
+than to your terminal.
 
 ### macOS 13+
 

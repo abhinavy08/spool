@@ -31,4 +31,4 @@ jobs:
       - name: Test
         run: cargo test --workspace
       - name: Release build
-        run: cargo build --release -p spool
+        run: cargo build --release -p spool-wm

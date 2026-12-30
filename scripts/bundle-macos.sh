@@ -19,7 +19,7 @@ set -eu
 cd "$(dirname "$0")/.."
 bin=${SPOOL_BINARY:-target/release/spool}
 if [ -z "${SPOOL_BINARY:-}" ]; then
-    cargo build --release -p spool
+    cargo build --release -p spool-wm
 fi
 
 app=dist/Spool.app
