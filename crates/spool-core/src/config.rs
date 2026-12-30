@@ -52,6 +52,15 @@ pub struct LayoutColumn {
     pub width: Option<f64>,
 }
 
+/// Widths for displays whose name contains `name` (case ignored), from a
+/// `[displays."<name>"]` table; unset ones fall back to the top-level values.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DisplayRule {
+    pub name: String,
+    pub default_width: Option<f64>,
+    pub width_presets: Option<Vec<f64>>,
+}
+
 /// Per-app settings from an `[apps."<id>"]` table.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct AppRule {
@@ -108,6 +117,8 @@ pub struct Config {
     /// Columns to arrange open windows into, left to right, at start and on
     /// `apply-layout`.
     pub layout: Vec<LayoutColumn>,
+    /// Per-display widths, first match wins.
+    pub displays: Vec<DisplayRule>,
 }
 
 /// The defaults, in the file format. `Config::default()` is parsed from it, so the
@@ -165,6 +176,12 @@ pin-floats = false
 # [[layout]]
 # apps = ["com.tinyspeck.slackmacgap", "com.apple.finder"]   # stacked
 # width = 0.333333
+
+# Per-display widths, for displays whose name contains the key (case ignored;
+# `spool list` shows the names). Unset values use the ones above.
+# [displays."LG"]
+# default-width = 0.333333
+# width-presets = [0.25, 0.333333, 0.5]
 
 # Per-app rules, keyed like ignored-apps (`spool list` shows the ids):
 # [apps."com.apple.Terminal"]
@@ -263,6 +280,27 @@ impl Config {
     }
 
     /// Whether an app's windows stay out of the strip (`ignored-apps` or `float`).
+    fn display_rule(&self, display: &str) -> Option<&DisplayRule> {
+        let display = display.to_lowercase();
+        self.displays
+            .iter()
+            .find(|r| display.contains(&r.name.to_lowercase()))
+    }
+
+    /// `default-width`, or the display's own where a `[displays]` rule names it.
+    pub fn default_width_for(&self, display: &str) -> f64 {
+        self.display_rule(display)
+            .and_then(|r| r.default_width)
+            .unwrap_or(self.default_width)
+    }
+
+    /// `width-presets`, or the display's own where a `[displays]` rule names it.
+    pub fn width_presets_for(&self, display: &str) -> &[f64] {
+        self.display_rule(display)
+            .and_then(|r| r.width_presets.as_deref())
+            .unwrap_or(&self.width_presets)
+    }
+
     pub fn is_floating_app(&self, app: &str) -> bool {
         self.ignored_apps
             .iter()
@@ -304,17 +342,27 @@ impl Config {
             c.resize_step = v;
         }
         if let Some(v) = raw.width_presets {
-            if v.is_empty() {
-                return Err(ConfigError::InvalidValue {
-                    field: "width-presets",
-                    reason: "must not be empty",
-                });
-            }
-            c.width_presets = v
-                .into_iter()
-                .map(|p| share("width-presets", p))
-                .collect::<Result<_, _>>()?;
+            c.width_presets = presets("width-presets", v)?;
         }
+        let mut displays: Vec<(String, RawDisplayRule)> =
+            raw.displays.unwrap_or_default().into_iter().collect();
+        displays.sort_by(|a, b| a.0.cmp(&b.0));
+        c.displays = displays
+            .into_iter()
+            .map(|(name, rule)| {
+                Ok(DisplayRule {
+                    name,
+                    default_width: rule
+                        .default_width
+                        .map(|w| share("displays.default-width", w))
+                        .transpose()?,
+                    width_presets: rule
+                        .width_presets
+                        .map(|p| presets("displays.width-presets", p))
+                        .transpose()?,
+                })
+            })
+            .collect::<Result<_, ConfigError>>()?;
         if let Some(v) = raw.ignored_apps {
             c.ignored_apps = v;
         }
@@ -466,6 +514,7 @@ impl Config {
             app_keys: HashMap::new(),
             app_bring_keys: HashMap::new(),
             layout: Vec::new(),
+            displays: Vec::new(),
             focus_border: true,
             focus_border_color: [0xf5, 0xb4, 0x3c],
             pin_floats: false,
@@ -496,6 +545,16 @@ fn hex_color(text: &str) -> Option<[u8; 3]> {
     }
     let byte = |i: usize| u8::from_str_radix(digits.get(i..i + 2)?, 16).ok();
     Some([byte(0)?, byte(2)?, byte(4)?])
+}
+
+fn presets(field: &'static str, v: Vec<f64>) -> Result<Vec<f64>, ConfigError> {
+    if v.is_empty() {
+        return Err(ConfigError::InvalidValue {
+            field,
+            reason: "must not be empty",
+        });
+    }
+    v.into_iter().map(|p| share(field, p)).collect()
 }
 
 fn share(field: &'static str, v: f64) -> Result<f64, ConfigError> {
@@ -531,6 +590,14 @@ struct RawConfig {
     focus_border_color: Option<String>,
     apps: Option<HashMap<String, RawAppRule>>,
     layout: Option<Vec<RawLayoutColumn>>,
+    displays: Option<HashMap<String, RawDisplayRule>>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+struct RawDisplayRule {
+    default_width: Option<f64>,
+    width_presets: Option<Vec<f64>>,
 }
 
 #[derive(Deserialize)]

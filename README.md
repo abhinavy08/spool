@@ -384,6 +384,8 @@ key = "ctrl+alt+d"
 - A key that's already a shortcut is refused with a message saying which one.
   To reuse it, free it first with `"ctrl+alt+t" = "none"` under `[bindings]`.
   Free `ctrl+alt` letters by default: `b d g i p q s u v x y z`.
+- An app with no tiled window but floating ones (`float = true`, or floated
+  with `t`): the key brings those forward, one per press.
 - App keys appear in the shortcut list (`ctrl+alt+/`) as "jump to Ghostty".
 
 Per-app rules use the same identifiers:
@@ -410,6 +412,23 @@ the app's own), centred; after that it's yours to move and resize. Windows
 already open when Spool starts are left alone. Floating a window by hand with
 `ctrl+alt+t` uses the same size. Adding `float = true` to an app that has
 tiled windows takes them out of the strip on reload, at that size.
+
+### Per-display widths
+
+A wide external monitor can use narrower columns than the laptop screen. A
+`[displays]` table applies to every display whose name contains its key (case
+ignored); `spool list` shows each display's name, e.g. "Built-in Retina
+Display" or "LG HDR 4K" on macOS, "HDMI-1" on Linux, the monitor model and
+`\\.\DISPLAY2` on Windows.
+
+```toml
+[displays."LG"]
+default-width = 0.333333            # new windows there open a third wide
+width-presets = [0.25, 0.333333, 0.5]
+```
+
+Anything a display rule leaves out uses the top-level setting, and an app's
+own `width` still wins over both.
 
 Every shortcut can be rebound. Your bindings are added to the defaults, and
 `"none"` removes one:

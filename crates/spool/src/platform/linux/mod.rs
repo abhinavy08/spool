@@ -619,6 +619,16 @@ impl Platform for X11Backend {
         _ = self.conn.flush();
     }
 
+    fn display_name(&mut self, display: DisplayId) -> String {
+        // The display id is the RandR monitor's name atom ("HDMI-1", "eDP-1").
+        u32::try_from(display.0)
+            .ok()
+            .and_then(|atom| self.conn.get_atom_name(atom).ok())
+            .and_then(|cookie| cookie.reply().ok())
+            .map(|reply| String::from_utf8_lossy(&reply.name).into_owned())
+            .unwrap_or_default()
+    }
+
     fn close(&mut self, window: WindowId) {
         let Ok(w) = Window::try_from(window.0) else {
             return;

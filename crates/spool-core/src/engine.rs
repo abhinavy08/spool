@@ -89,6 +89,11 @@ pub struct WindowMove {
 pub trait Platform {
     /// All displays, the primary (menu bar / taskbar) one first.
     fn displays(&mut self) -> Vec<Display>;
+    /// A display's name as the user knows it ("LG HDR 4K", "HDMI-1"), for
+    /// `[displays]` rules. Empty by default.
+    fn display_name(&mut self, _display: DisplayId) -> String {
+        String::new()
+    }
     /// Every tileable window in `scope`, on the current macOS Space / virtual desktop.
     /// Windows that drop out of this list leave the strip, and come back when they reappear.
     fn windows(&mut self, scope: Scope) -> Vec<WindowInfo>;
@@ -332,6 +337,8 @@ pub struct Engine {
     floated: Vec<(WindowId, String)>,
     /// Windows the backend was told to keep on top.
     pinned: HashSet<WindowId>,
+    /// What the backend calls each display, for `[displays]` rules.
+    display_names: HashMap<DisplayId, String>,
     /// Windows of floating apps already seen, so each is sized only when it
     /// first appears.
     placed: HashSet<WindowId>,
@@ -368,6 +375,7 @@ impl Engine {
             tile_anyway: HashSet::new(),
             floated: Vec::new(),
             pinned: HashSet::new(),
+            display_names: HashMap::new(),
             placed: HashSet::new(),
             to_float: Vec::new(),
             active_display: None,
@@ -652,7 +660,8 @@ impl Engine {
             return;
         };
         let s = self.config.layout_settings();
-        let presets = &self.config.width_presets;
+        let name = self.display_names.get(&d).map_or("", String::as_str);
+        let presets = self.config.width_presets_for(name);
         let resize_step = self.config.resize_step;
         let Some(strip) = self.strips.get_mut(&d).filter(|s| !s.is_empty()) else {
             return;
@@ -1061,6 +1070,12 @@ impl Engine {
         self.floating.insert(id);
     }
 
+    /// `default-width` for display `d`, after any `[displays]` rule.
+    fn default_width(&self, d: DisplayId) -> f64 {
+        let name = self.display_names.get(&d).map_or("", String::as_str);
+        self.config.default_width_for(name)
+    }
+
     /// Takes a tiled window out of the strip and centres it at its floating
     /// size.
     fn float_out<P: Platform>(&mut self, p: &mut P, id: WindowId) {
@@ -1446,6 +1461,7 @@ impl Engine {
             .map(|r| r.display)
             .or(self.current_display())
             .unwrap_or_else(|| self.display_for(&info.frame));
+        let default_width = self.default_width(d);
         let strip = self.strips.entry(d).or_default();
         match before {
             Some(r) => {
@@ -1465,7 +1481,7 @@ impl Engine {
                     .config
                     .rule_for(&info.app_name)
                     .and_then(|r| r.width)
-                    .unwrap_or(self.config.default_width);
+                    .unwrap_or(default_width);
                 strip.insert(
                     info.id,
                     ColumnWidth::Fraction(share),
@@ -1559,6 +1575,10 @@ impl Engine {
         current
             .iter()
             .for_each(|d| _ = self.strips.entry(d.id).or_default());
+        self.display_names = current
+            .iter()
+            .map(|d| (d.id, p.display_name(d.id)))
+            .collect();
         if self
             .active_display
             .is_none_or(|a| !current.iter().any(|d| d.id == a))

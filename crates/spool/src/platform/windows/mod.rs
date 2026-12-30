@@ -28,7 +28,8 @@ use windows::Win32::Graphics::Dwm::{
     DwmGetWindowAttribute, DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
-    EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO,
+    DISPLAY_DEVICEW, EnumDisplayDevicesW, EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR,
+    MONITORINFO, MONITORINFOEXW,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{
@@ -544,6 +545,45 @@ impl Platform for WinBackend {
         }
     }
 
+    fn display_name(&mut self, display: DisplayId) -> String {
+        // The display id is the HMONITOR (see `displays`).
+        let monitor = HMONITOR(display.0 as usize as *mut c_void);
+        let mut info = MONITORINFOEXW {
+            monitorInfo: MONITORINFO {
+                cbSize: size32::<MONITORINFOEXW>(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        // SAFETY: cbSize says the buffer is the larger MONITORINFOEXW, which
+        // starts with a MONITORINFO, so the pointer cast is what the API expects.
+        if !unsafe { GetMonitorInfoW(monitor, (&raw mut info).cast::<MONITORINFO>()) }.as_bool() {
+            return String::new();
+        }
+        let device = wide_to_string(&info.szDevice);
+        let mut adapter = DISPLAY_DEVICEW {
+            cb: size32::<DISPLAY_DEVICEW>(),
+            ..Default::default()
+        };
+        // SAFETY: `info.szDevice` is NUL-terminated and `adapter` has its size set;
+        // both outlive the call. Device 0 of a display is its monitor.
+        let found = unsafe {
+            EnumDisplayDevicesW(
+                windows::core::PCWSTR(info.szDevice.as_ptr()),
+                0,
+                &mut adapter,
+                0,
+            )
+        }
+        .as_bool();
+        let friendly = if found {
+            wide_to_string(&adapter.DeviceString)
+        } else {
+            String::new()
+        };
+        format!("{friendly} {device}").trim().to_owned()
+    }
+
     fn pin(&mut self, window: WindowId, pin: Pin) {
         let after = match pin {
             Pin::On => HWND_TOPMOST,
@@ -819,6 +859,12 @@ fn rect(r: RECT) -> Rect {
 /// Window messages carry pointers and handles in pointer-sized integers (LPARAM),
 /// and handles are opaque pointer-sized values: the `as` casts between them in
 /// this file only move that value between representations, as Win32 requires.
+/// A NUL-terminated UTF-16 buffer as a String.
+fn wide_to_string(wide: &[u16]) -> String {
+    let len = wide.iter().position(|&c| c == 0).unwrap_or(wide.len());
+    String::from_utf16_lossy(&wide[..len])
+}
+
 fn size32<T>() -> u32 {
     u32::try_from(size_of::<T>()).unwrap_or(u32::MAX)
 }

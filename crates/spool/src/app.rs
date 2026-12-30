@@ -680,9 +680,10 @@ pub fn describe(p: &mut impl Platform) -> String {
     let mut out = String::new();
     for d in p.displays() {
         let (f, a) = (d.frame, d.area);
+        let name = p.display_name(d.id);
         _ = writeln!(
             out,
-            "display {:>10}  frame {}x{} at ({}, {})  usable {}x{} at ({}, {})",
+            "display {:>10}  frame {}x{} at ({}, {})  usable {}x{} at ({}, {})  \"{name}\"",
             d.id.0, f.width, f.height, f.x, f.y, a.width, a.height, a.x, a.y
         );
     }

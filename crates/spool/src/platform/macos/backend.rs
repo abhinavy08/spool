@@ -269,6 +269,21 @@ impl Platform for MacBackend {
             .collect()
     }
 
+    fn display_name(&mut self, display: DisplayId) -> String {
+        let key = NSString::from_str("NSScreenNumber");
+        NSScreen::screens(self.mtm)
+            .iter()
+            .find(|screen| {
+                screen
+                    .deviceDescription()
+                    .objectForKey(&key)
+                    .and_then(|n| n.downcast::<NSNumber>().ok())
+                    .is_some_and(|n| u64::from(n.unsignedIntValue()) == display.0)
+            })
+            .map(|screen| screen.localizedName().to_string())
+            .unwrap_or_default()
+    }
+
     fn windows(&mut self, scope: Scope) -> Vec<WindowInfo> {
         let mut out = Vec::new();
         for app in self.running_apps(scope) {

@@ -64,6 +64,10 @@ impl Platform for Fake {
         self.displays.clone()
     }
 
+    fn display_name(&mut self, display: DisplayId) -> String {
+        format!("Screen {}", display.0)
+    }
+
     fn windows(&mut self, scope: Scope) -> Vec<WindowInfo> {
         let mut out: Vec<WindowInfo> = self
             .windows
@@ -1015,4 +1019,24 @@ fn an_app_key_reaches_the_apps_floating_windows() {
     assert_eq!(w.os.focused, Some(9), "the newest");
     w.send(Event::FocusApp("app4".to_owned()));
     assert_eq!(w.os.focused, Some(8), "again: the other one");
+}
+
+#[test]
+fn a_display_rule_sets_new_windows_widths_there() {
+    let mut w = World::three_windows_with("[displays.\"screen 2\"]\ndefault-width = 0.25");
+    w.os.displays.push(Display {
+        id: DisplayId(2),
+        frame: Rect::new(1000.0, 0.0, 800.0, 600.0),
+        area: Rect::new(1000.0, 0.0, 800.0, 600.0),
+    });
+    w.send(Event::DisplaysChanged);
+    w.command(Command::FocusNextDisplay);
+    w.os.open(4, 1100.0, 300.0);
+    w.os.focused = Some(4);
+    w.send(Event::WindowsChanged(Scope::App(AppId(4))));
+    let width = w
+        .engine
+        .strip(DisplayId(2))
+        .and_then(|s| s.columns().first().map(|c| c.width()));
+    assert_eq!(width, Some(spool_core::ColumnWidth::Fraction(0.25)));
 }
