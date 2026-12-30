@@ -217,6 +217,14 @@ back. A notice says which floor you're on.
 Workspaces are Spool's own, inside one macOS Space or Windows virtual desktop,
 so switching is instant and needs no system settings.
 
+### Editing the config
+
+Spool notices when you save the config file and reloads it by itself,
+with a short "Config reloaded" notice (or the error, if the file has a
+mistake, while it keeps the old settings). It's told by the OS when the file
+changes, so it costs nothing while you aren't editing. `ctrl+alt+shift+,`
+and **Reload config** in the menu still work.
+
 ### Logs
 
 While it runs, Spool writes what it does (windows it tiles, config reloads,

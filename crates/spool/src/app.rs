@@ -57,6 +57,8 @@ pub enum Input {
     Command(Command),
     /// Clicked in the overview.
     Pick(WindowId),
+    /// The config file (or its folder) changed on disk.
+    ConfigTouched,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -172,6 +174,10 @@ pub struct App<B: Backend> {
     engine: Engine,
     backend: B,
     config_path: Option<PathBuf>,
+    /// The config file's text as last loaded, so only real edits reload.
+    config_text: Option<String>,
+    /// When to look at the config file after it was touched.
+    reload_at: Option<Instant>,
     log_path: Option<PathBuf>,
     problems: Problems,
     /// Problems not yet flashed on screen.
@@ -198,6 +204,10 @@ struct SessionFile {
 
 /// How long after a change the session is saved, so a burst of moves costs
 /// one write.
+/// How long after the config file is touched it's read, so an editor's
+/// several writes of one save cost one reload.
+const RELOAD_AFTER: std::time::Duration = std::time::Duration::from_millis(150);
+
 const SAVE_AFTER: std::time::Duration = std::time::Duration::from_secs(2);
 
 impl SessionFile {
@@ -243,6 +253,11 @@ impl<B: Backend> App<B> {
         let mut app = App {
             engine,
             backend,
+            config_text: setup
+                .config_path
+                .as_ref()
+                .and_then(|p| std::fs::read_to_string(p).ok()),
+            reload_at: None,
             config_path: setup.config_path,
             log_path: setup.log_path,
             problems: Problems {
@@ -317,6 +332,7 @@ impl<B: Backend> App<B> {
             self.overlay.map(|(_, until)| until),
             self.map.map(|(_, until)| until),
             self.session.save_at,
+            self.reload_at,
         ]
         .into_iter()
         .flatten()
@@ -378,6 +394,11 @@ impl<B: Backend> App<B> {
                     self.map = None;
                     continue;
                 }
+                Input::ConfigTouched => {
+                    // Editors write in several steps; settle first.
+                    self.reload_at = Some(now + RELOAD_AFTER);
+                    continue;
+                }
             };
             match command {
                 Command::Quit => return Flow::Quit,
@@ -432,6 +453,10 @@ impl<B: Backend> App<B> {
 
     /// Overlay timeouts, the overview, warnings and the tray, once per pass.
     fn after_pass(&mut self, now: Instant, moved: bool) {
+        if self.reload_at.is_some_and(|t| t <= now) {
+            self.reload_at = None;
+            self.reload_if_edited(now);
+        }
         if self.engine.take_session_changed() && self.session.save_at.is_none() {
             self.session.save_at = Some(now + SAVE_AFTER);
         }
@@ -625,10 +650,28 @@ impl<B: Backend> App<B> {
         }
     }
 
+    /// Reloads when the file's text changed since it was last loaded, and
+    /// says so on screen (a broken file shows its error instead).
+    fn reload_if_edited(&mut self, now: Instant) {
+        let text = self
+            .config_path
+            .as_ref()
+            .and_then(|p| std::fs::read_to_string(p).ok());
+        if text.is_none() || text == self.config_text {
+            return;
+        }
+        self.reload_config();
+        if self.problems.config.is_none() {
+            let notice = "Config reloaded".to_owned();
+            self.show(Showing::Notice, notice, Anchor::Bottom, now + NOTICE_FOR);
+        }
+    }
+
     fn reload_config(&mut self) {
         let Some(path) = self.config_path.clone() else {
             return;
         };
+        self.config_text = std::fs::read_to_string(&path).ok();
         match config_file::load(&path) {
             Ok(config) => {
                 self.engine.set_config(config);
@@ -961,6 +1004,50 @@ mod tests {
         assert!(!holds_escape(&mut app), "and gave Esc back");
         // The other shortcuts survive the rebinding.
         assert!(app.backend_mut().keys.len() > 20);
+    }
+
+    #[test]
+    fn a_saved_config_reloads_once_it_settles_and_only_when_it_changed() {
+        let dir = std::env::temp_dir().join(format!("spool-reload-{}", std::process::id()));
+        _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("config.toml");
+        _ = std::fs::write(&path, "gap = 8\n");
+        let screen = Screen {
+            frames: Vec::new(),
+            keys: Vec::new(),
+            opened: Vec::new(),
+        };
+        let setup = Setup {
+            config: Config::default(),
+            config_path: Some(path.clone()),
+            config_problem: None,
+            first_run: FirstRun::No,
+            session_path: None,
+            log_path: None,
+        };
+        let mut app = App::new(screen, setup);
+        let now = Instant::now();
+        app.start(now);
+
+        // Touched but not changed (an editor saving the same text): no reload.
+        app.handle(vec![Input::ConfigTouched], now);
+        app.handle(Vec::new(), now + RELOAD_AFTER);
+        assert_eq!(app.overlay, None);
+
+        _ = std::fs::write(&path, "gap = 20\n");
+        app.handle(vec![Input::ConfigTouched], now);
+        assert!(
+            app.engine.config().gap < 20.0,
+            "waits for the editor to finish"
+        );
+        assert_eq!(app.next_wakeup(), Some(now + RELOAD_AFTER));
+        app.handle(Vec::new(), now + RELOAD_AFTER);
+        assert!((app.engine.config().gap - 20.0).abs() < f64::EPSILON);
+        assert!(
+            matches!(app.overlay, Some((Showing::Notice, _))),
+            "and says so"
+        );
+        _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

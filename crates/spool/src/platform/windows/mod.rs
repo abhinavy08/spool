@@ -22,7 +22,9 @@ use spool_core::{
     AppId, Display, DisplayId, Event, FocusedWindow, Key, KeyCombo, Modifiers, Pin, Platform, Rect,
     Resize, Scope, WindowId, WindowInfo, WindowKind, WindowMove,
 };
-use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{
+    CloseHandle, HANDLE, HWND, LPARAM, LRESULT, RECT, WAIT_OBJECT_0, WPARAM,
+};
 use windows::Win32::Graphics::Dwm::{
     DWMWA_BORDER_COLOR, DWMWA_CLOAKED, DWMWA_COLOR_DEFAULT, DWMWA_EXTENDED_FRAME_BOUNDS,
     DwmGetWindowAttribute, DwmSetWindowAttribute,
@@ -30,6 +32,10 @@ use windows::Win32::Graphics::Dwm::{
 use windows::Win32::Graphics::Gdi::{
     DISPLAY_DEVICEW, EnumDisplayDevicesW, EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR,
     MONITORINFO, MONITORINFOEXW,
+};
+use windows::Win32::Storage::FileSystem::{
+    FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE, FindCloseChangeNotification,
+    FindFirstChangeNotificationW, FindNextChangeNotification,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{
@@ -100,6 +106,7 @@ pub fn run(setup: Setup) -> Result<(), Report<PlatformError>> {
         message_window: message_window.0,
         ..WinBackend::default()
     };
+    let config_watch = setup.config_path.as_deref().and_then(ConfigWatch::new);
     let mut app = App::new(backend, setup);
     app.start(Instant::now());
     tracing::info!("running; Ctrl-C (or ctrl+alt+shift+q) restores all windows and quits");
@@ -109,10 +116,18 @@ pub fn run(setup: Setup) -> Result<(), Report<PlatformError>> {
             u32::try_from(t.saturating_duration_since(Instant::now()).as_millis())
                 .unwrap_or(INFINITE - 1)
         });
-        // SAFETY: no handles; wakes on any queued message.
-        unsafe { MsgWaitForMultipleObjectsEx(None, timeout, QS_ALLINPUT, MWMO_INPUTAVAILABLE) };
+        let handles: Vec<HANDLE> = config_watch.iter().map(|w| w.0).collect();
+        // SAFETY: the handles stay open for the call; wakes on any queued
+        // message too.
+        let woke = unsafe {
+            MsgWaitForMultipleObjectsEx(Some(&handles), timeout, QS_ALLINPUT, MWMO_INPUTAVAILABLE)
+        };
 
         let mut inputs = Vec::new();
+        if let Some(watch) = config_watch.as_ref().filter(|_| woke == WAIT_OBJECT_0) {
+            watch.rearm();
+            inputs.push(Input::ConfigTouched);
+        }
         let mut msg = MSG::default();
         // SAFETY: `msg` is a valid out-pointer; drains the whole queue in one go.
         while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
@@ -268,6 +283,43 @@ unsafe extern "system" fn win_event(
             lparam,
         )
     };
+}
+
+/// A change notification on the config's folder: signalled when a file there
+/// is written or renamed into place (how editors save). Waited on with the
+/// message queue, so it costs nothing while nothing changes.
+struct ConfigWatch(HANDLE);
+
+impl ConfigWatch {
+    fn new(path: &std::path::Path) -> Option<ConfigWatch> {
+        use std::os::windows::ffi::OsStrExt as _;
+        let dir = path.parent()?;
+        std::fs::create_dir_all(dir).ok()?;
+        let wide: Vec<u16> = dir.as_os_str().encode_wide().chain([0]).collect();
+        // SAFETY: `wide` is NUL-terminated and outlives the call.
+        let handle = unsafe {
+            FindFirstChangeNotificationW(
+                windows::core::PCWSTR(wide.as_ptr()),
+                false,
+                FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_FILE_NAME,
+            )
+        }
+        .ok()?;
+        Some(ConfigWatch(handle))
+    }
+
+    /// Waits for the next change.
+    fn rearm(&self) {
+        // SAFETY: our own live change handle.
+        _ = unsafe { FindNextChangeNotification(self.0) };
+    }
+}
+
+impl Drop for ConfigWatch {
+    fn drop(&mut self) {
+        // SAFETY: our own change handle, closed once.
+        _ = unsafe { FindCloseChangeNotification(self.0) };
+    }
 }
 
 /// A hidden top-level window: the only way to hear WM_DISPLAYCHANGE and work-area

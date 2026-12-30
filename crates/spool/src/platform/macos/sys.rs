@@ -21,6 +21,8 @@ pub type AXError = i32;
 pub type OSStatus = i32;
 pub type Pid = i32;
 
+/// `CFFileDescriptorEnableCallBacks`: call back when the descriptor is readable.
+pub const kCFFileDescriptorReadCallBack: CFOptionFlags = 1;
 pub const kAXErrorSuccess: AXError = 0;
 pub const kAXErrorCannotComplete: AXError = -25204;
 pub const kAXErrorNotificationAlreadyRegistered: AXError = -25209;
@@ -177,9 +179,23 @@ unsafe extern "C" {
     ) -> Boolean;
 
     pub fn CFRunLoopGetMain() -> CFTypeRef;
+    pub fn CFRunLoopGetCurrent() -> CFTypeRef;
     /// Runs the current thread's run loop for up to `seconds`.
     pub fn CFRunLoopRunInMode(mode: CFTypeRef, seconds: f64, return_after_source: Boolean) -> i32;
     pub fn CFRunLoopAddSource(run_loop: CFTypeRef, source: CFTypeRef, mode: CFTypeRef);
+    pub fn CFFileDescriptorCreate(
+        alloc: CFTypeRef,
+        fd: i32,
+        close_on_invalidate: Boolean,
+        callout: unsafe extern "C" fn(CFTypeRef, CFOptionFlags, *mut c_void),
+        context: *const CFRunLoopContext,
+    ) -> CFTypeRef;
+    pub fn CFFileDescriptorEnableCallBacks(descriptor: CFTypeRef, types: CFOptionFlags);
+    pub fn CFFileDescriptorCreateRunLoopSource(
+        alloc: CFTypeRef,
+        descriptor: CFTypeRef,
+        order: CFIndex,
+    ) -> CFTypeRef;
     pub fn CFRunLoopRemoveSource(run_loop: CFTypeRef, source: CFTypeRef, mode: CFTypeRef);
     pub fn CFRunLoopObserverCreate(
         alloc: CFTypeRef,

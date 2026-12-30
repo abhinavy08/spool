@@ -133,6 +133,10 @@ impl MacBackend {
                 Event::WindowsChanged(Scope::App(AppId(pid_u64(pid))))
             }
             Raw::Recheck(pid) => Event::WindowsChanged(Scope::App(AppId(pid_u64(pid)))),
+            Raw::ConfigTouched => {
+                out.push(Input::ConfigTouched);
+                return;
+            }
             Raw::MapClick(at) => {
                 if let Some(window) = self.map.as_ref().and_then(|(_, map)| map.hit(at)) {
                     out.push(Input::Pick(window));

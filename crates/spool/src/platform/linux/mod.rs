@@ -11,6 +11,7 @@ mod doctor;
 mod map;
 
 use std::collections::{HashMap, HashSet};
+use std::mem;
 use std::os::fd::OwnedFd;
 use std::sync::Arc;
 use std::sync::mpsc;
@@ -91,6 +92,7 @@ pub fn run(setup: Setup) -> Result<(), Report<PlatformError>> {
     let (wake_rx, wake_tx) = rustix::pipe::pipe().change_context(PlatformError::System)?;
     let (commands_tx, commands) = mpsc::channel();
 
+    let config_watch = setup.config_path.as_deref().and_then(watch_config);
     let mut backend = X11Backend::connect()?;
     backend.listen_on_root()?;
     backend.picks = Some(Picks {
@@ -101,8 +103,12 @@ pub fn run(setup: Setup) -> Result<(), Report<PlatformError>> {
     app.start(Instant::now());
     tracing::info!("running; Ctrl-C (or ctrl+alt+shift+q) restores all windows and quits");
 
+    let mut config_touched = false;
     loop {
         let mut inputs: Vec<Input> = commands.try_iter().map(Input::Command).collect();
+        if mem::take(&mut config_touched) {
+            inputs.push(Input::ConfigTouched);
+        }
         // Drain what x11rb already buffered before sleeping on the socket.
         loop {
             match app.backend_mut().conn.poll_for_event() {
@@ -127,11 +133,14 @@ pub fn run(setup: Setup) -> Result<(), Report<PlatformError>> {
             }
         });
         let backend = app.backend_mut();
-        let mut fds = [
+        let mut fds = vec![
             PollFd::new(backend.conn.stream(), PollFlags::IN),
             PollFd::new(&quit_rx, PollFlags::IN),
             PollFd::new(&wake_rx, PollFlags::IN),
         ];
+        if let Some(watch) = &config_watch {
+            fds.push(PollFd::new(watch, PollFlags::IN));
+        }
         match poll(&mut fds, timeout.as_ref()) {
             Ok(_) | Err(rustix::io::Errno::INTR) => {}
             Err(e) => return Err(Report::new(e).change_context(PlatformError::System)),
@@ -143,12 +152,35 @@ pub fn run(setup: Setup) -> Result<(), Report<PlatformError>> {
         if !fds[2].revents().is_empty() {
             drain(&wake_rx);
         }
+        if fds.get(3).is_some_and(|fd| !fd.revents().is_empty())
+            && let Some(watch) = &config_watch
+        {
+            drain(watch);
+            config_touched = true;
+        }
     }
 }
 
-/// Empties the wake pipe; the commands themselves come from the channel.
+/// An inotify descriptor that turns readable when anything in the config's
+/// folder is written, created or renamed into place (how editors save).
+/// Part of the poll loop, so it costs nothing while nothing changes.
+fn watch_config(path: &std::path::Path) -> Option<OwnedFd> {
+    use rustix::fs::inotify;
+    let dir = path.parent()?;
+    std::fs::create_dir_all(dir).ok()?;
+    let fd = inotify::init(inotify::CreateFlags::NONBLOCK | inotify::CreateFlags::CLOEXEC).ok()?;
+    let events = inotify::WatchFlags::CLOSE_WRITE
+        | inotify::WatchFlags::MOVED_TO
+        | inotify::WatchFlags::CREATE;
+    inotify::add_watch(&fd, dir, events).ok()?;
+    Some(fd)
+}
+
+/// Empties the wake pipe (the commands themselves come from the channel), or
+/// the config watch.
 fn drain(pipe: &OwnedFd) {
-    let mut buffer = [0u8; 64];
+    // Room for whole inotify events, which can't be read in pieces.
+    let mut buffer = [0u8; 4096];
     while rustix::io::read(pipe, &mut buffer).is_ok_and(|n| n == buffer.len()) {}
 }
 

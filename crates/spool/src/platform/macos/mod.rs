@@ -11,6 +11,7 @@ mod chrome;
 mod doctor;
 mod input;
 mod sys;
+mod watch;
 
 use std::cell::RefCell;
 use std::ffi::c_void;
@@ -105,6 +106,8 @@ pub enum Raw {
     Menu(isize),
     /// A click in the overview, panel-local.
     MapClick(Point),
+    /// Something happened to the config file or its folder.
+    ConfigTouched,
 }
 
 /// Where callbacks leave input for the next drain.
@@ -335,6 +338,13 @@ pub fn run(setup: Setup) -> Result<(), Report<PlatformError>> {
 
     let inbox = Rc::new(Inbox::default());
     wait_for_permission(mtm, &inbox, &quit);
+    if let Some(path) = &setup.config_path
+        && let Some(dir) = path.parent()
+        && std::fs::create_dir_all(dir).is_ok()
+        && !watch::ConfigWatch::start(path, inbox.clone())
+    {
+        tracing::warn!("can't watch the config file; reload it from the menu after editing");
+    }
     let mut app = App::new(MacBackend::new(mtm, inbox.clone()), setup);
     app.start(Instant::now());
 
