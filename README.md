@@ -208,6 +208,8 @@ A window you float with `t` stays where you put it on screen while the strip
 scrolls under it. Focusing a tiled window puts that window in front, so the
 floating one can end up behind it; `shift+t` brings it back to the front.
 With several floated windows, each press goes to the one floated before.
+Windows of apps with `float = true` (see [Per-app rules](#app-keys)) are in
+the cycle too; dialogs Spool floats by itself are not.
 
 This makes dragging between apps easy: float Finder, go to the app you want
 to drop into, press `shift+t`, and drag from Finder onto the part of the app
@@ -277,7 +279,7 @@ defaults and shows what's wrong.
 | `show-position` | `true` | flash the overview after moving between columns |
 | `focus-border` | `true` | draw a border around the active window |
 | `focus-border-color` | `"#f5b43c"` | its colour |
-| `pin-floats` | `false` | keep floated windows on top (Windows and Linux) |
+| `pin-floats` | `false` | keep floating windows on top (Windows and Linux) |
 
 `ignored-apps` takes the app's identifier, not its display name:
 
@@ -406,7 +408,8 @@ height = 0.5       # half by half the screen, centred
 window of the app opens at `width` x `height` (either can be left out to keep
 the app's own), centred; after that it's yours to move and resize. Windows
 already open when Spool starts are left alone. Floating a window by hand with
-`ctrl+alt+t` uses the same size.
+`ctrl+alt+t` uses the same size. Adding `float = true` to an app that has
+tiled windows takes them out of the strip on reload, at that size.
 
 Every shortcut can be rebound. Your bindings are added to the defaults, and
 `"none"` removes one:

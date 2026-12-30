@@ -958,6 +958,10 @@ fn a_floating_app_opens_at_its_size_once() {
     w.send(Event::WindowsChanged(Scope::App(AppId(4))));
     assert_eq!(w.os.frame(8), moved, "then it's the user's to move");
 
+    w.os.focused = Some(1);
+    w.command(Command::FocusFloating);
+    assert_eq!(w.os.focused, Some(8), "the floating key reaches it");
+
     w.float(2);
     assert_eq!(
         w.os.frame(2).height,
@@ -977,4 +981,23 @@ fn floating_app_windows_open_before_spool_keep_their_size() {
     engine.handle(&mut os, Event::Started, Instant::now());
     engine.handle(&mut os, Event::WindowsChanged(Scope::All), Instant::now());
     assert_eq!(os.frame(8), open);
+}
+
+#[test]
+fn a_reload_that_floats_an_app_takes_its_windows_out_and_sizes_them() {
+    let mut w = World::three_windows();
+    let config = "gap = 10\npadding = 0\n[apps.app2]\nfloat = true\nwidth = 0.5\nheight = 0.5";
+    w.engine
+        .set_config(Config::parse(config).unwrap_or_else(|e| unreachable!("test config: {e}")));
+    w.engine.flush(&mut w.os, w.now);
+    assert_eq!(w.order(), [1, 3], "out of the strip");
+    assert_eq!(
+        w.os.frame(2),
+        Rect::new(250.0, 200.0, 500.0, 400.0),
+        "a quarter, centred"
+    );
+
+    w.os.focused = Some(1);
+    w.command(Command::FocusFloating);
+    assert_eq!(w.os.focused, Some(2), "and the floating key reaches it");
 }

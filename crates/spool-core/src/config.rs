@@ -148,7 +148,8 @@ show-position = true
 # Draw a border around the active window, in the gap around it.
 focus-border = true
 focus-border-color = "#f5b43c"
-# Keep windows you float (ctrl+alt+t) on top of the others until tiled again.
+# Keep floating windows (floated with ctrl+alt+t, or by an app's float rule)
+# on top of the others until tiled again.
 # Windows and Linux only: macOS doesn't allow it, so there use
 # ctrl+alt+shift+t to bring them to the front.
 pin-floats = false

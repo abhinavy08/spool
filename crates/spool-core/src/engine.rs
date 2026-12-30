@@ -327,13 +327,17 @@ pub struct Engine {
     floating: HashSet<WindowId>,
     /// Dialog-like windows the user tiled anyway with `toggle-float`.
     tile_anyway: HashSet<WindowId>,
-    /// Windows the user floated with `toggle-float`, oldest first.
+    /// Windows floated by hand (`toggle-float`) or by an app's `float` rule,
+    /// oldest first: what `focus-floating` cycles through.
     floated: Vec<WindowId>,
     /// Windows the backend was told to keep on top.
     pinned: HashSet<WindowId>,
     /// Windows of floating apps already seen, so each is sized only when it
     /// first appears.
     placed: HashSet<WindowId>,
+    /// Tiled windows whose app a config reload made floating, to take out
+    /// of the strip at the next flush.
+    to_float: Vec<WindowId>,
     active_display: Option<DisplayId>,
     pending_focus: Option<(WindowId, Instant)>,
     verify: HashSet<WindowId>,
@@ -365,6 +369,7 @@ impl Engine {
             floated: Vec::new(),
             pinned: HashSet::new(),
             placed: HashSet::new(),
+            to_float: Vec::new(),
             active_display: None,
             pending_focus: None,
             verify: HashSet::new(),
@@ -396,7 +401,7 @@ impl Engine {
             .filter(|(_, m)| self.config.is_floating_app(&m.app_name))
             .map(|(&id, _)| id)
             .collect();
-        ignored.into_iter().for_each(|id| self.remove(id));
+        self.to_float.extend(ignored);
         self.mark_all();
     }
 
@@ -528,6 +533,13 @@ impl Engine {
     /// Applies every pending layout in one batch (or starts sliding windows there,
     /// when animation is on), steps any running animation, then focuses.
     pub fn flush<P: Platform>(&mut self, p: &mut P, now: Instant) {
+        for id in mem::take(&mut self.to_float) {
+            if self.windows.contains_key(&id) {
+                self.float_out(p, id);
+                self.placed.insert(id);
+                self.floated.push(id);
+            }
+        }
         self.sync_pins(p);
         let animate = self.config.animation_ms > 0;
         let mut moves = Vec::new();
@@ -1026,13 +1038,19 @@ impl Engine {
     /// Takes a tiled window out of the strip and centres it on its display,
     /// fully on screen, so it can't stay parked.
     fn float<P: Platform>(&mut self, p: &mut P, id: WindowId) {
+        self.float_out(p, id);
+        self.floating.insert(id);
+    }
+
+    /// Takes a tiled window out of the strip and centres it at its floating
+    /// size.
+    fn float_out<P: Platform>(&mut self, p: &mut P, id: WindowId) {
         let area = self
             .display_of(id)
             .and_then(|d| self.display(d))
             .map(|d| d.area);
         let app = self.windows.get(&id).map(|m| m.app_name.clone());
         self.remove(id);
-        self.floating.insert(id);
         if let (Some(area), Some(frame), Some(app)) = (area, p.frame(id), app) {
             p.set_frames(&[WindowMove {
                 window: id,
@@ -1311,6 +1329,9 @@ impl Engine {
             } else if self.config.is_floating_app(&info.app_name) {
                 // Already open: left at the size the user gave it.
                 self.placed.insert(info.id);
+                if info.kind == WindowKind::Normal {
+                    self.floated.push(info.id);
+                }
             } else if !self.windows.contains_key(&info.id)
                 && !self.config.is_floating_app(&info.app_name)
             {
@@ -1364,6 +1385,7 @@ impl Engine {
             }
             if self.config.is_floating_app(&info.app_name) {
                 if self.placed.insert(id) && info.kind == WindowKind::Normal {
+                    self.floated.push(id);
                     self.place_new_floating(p, &info);
                 }
                 continue;
