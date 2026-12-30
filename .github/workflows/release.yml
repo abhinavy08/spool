@@ -1,0 +1,90 @@
+name: Release
+
+# Push a tag like v0.2.0 to build Spool for every OS and publish a GitHub
+# release with the downloads. Run it by hand to build without publishing.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+      - name: Build for Apple silicon and Intel
+        run: |
+          cargo build --release -p spool --target aarch64-apple-darwin
+          cargo build --release -p spool --target x86_64-apple-darwin
+          lipo -create -output spool \
+            target/aarch64-apple-darwin/release/spool \
+            target/x86_64-apple-darwin/release/spool
+      - name: Bundle Spool.app
+        run: |
+          SPOOL_BINARY="$PWD/spool" scripts/bundle-macos.sh
+          ditto -c -k --keepParent dist/Spool.app Spool-macos.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos
+          path: Spool-macos.zip
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release -p spool
+      - name: Zip
+        shell: pwsh
+        run: Compress-Archive -Path target/release/spool.exe -DestinationPath Spool-windows-x86_64.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: Spool-windows-x86_64.zip
+
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+      - uses: Swatinem/rust-cache@v2
+      - run: sudo apt-get update && sudo apt-get install -y musl-tools
+      # Static: runs on any x86_64 distribution.
+      - run: cargo build --release -p spool --target x86_64-unknown-linux-musl
+      - name: Archive
+        run: tar -czf Spool-linux-x86_64.tar.gz -C target/x86_64-unknown-linux-musl/release spool
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux
+          path: Spool-linux-x86_64.tar.gz
+
+  publish:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [macos, windows, linux]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "Spool $GITHUB_REF_NAME" \
+            --generate-notes \
+            Spool-macos.zip Spool-windows-x86_64.zip Spool-linux-x86_64.tar.gz

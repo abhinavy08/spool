@@ -19,8 +19,26 @@ viewport that scrolls along it, and focusing a window scrolls it into view.
 
 ## Install
 
-There are no prebuilt downloads yet: build it with Rust (install it from
-[rustup.rs](https://rustup.rs)). From the repository folder:
+**Download** the file for your system from the
+[latest release](https://github.com/abhinavy08/spool/releases/latest):
+
+| System | File | Then |
+| --- | --- | --- |
+| macOS (Apple silicon and Intel) | `Spool-macos.zip` | unzip, move `Spool.app` to Applications |
+| Windows 10/11 (x86_64) | `Spool-windows-x86_64.zip` | unzip, run `spool.exe` |
+| Linux (x86_64, any distribution) | `Spool-linux-x86_64.tar.gz` | `tar -xzf` it, put `spool` on your `PATH` |
+
+The downloads aren't signed by Apple or Microsoft, so the first start needs
+one extra step:
+
+- **macOS** says Spool "can't be opened" or "is damaged": run
+  `xattr -dr com.apple.quarantine /Applications/Spool.app` once, or
+  right-click Spool.app → Open → Open.
+- **Windows** SmartScreen says it "protected your PC": click *More info* →
+  *Run anyway*.
+
+**Or build it** with Rust (install it from [rustup.rs](https://rustup.rs)).
+From the repository folder:
 
 ```sh
 cargo install --path crates/spool   # puts `spool` in ~/.cargo/bin

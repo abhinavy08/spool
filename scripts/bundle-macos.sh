@@ -12,18 +12,23 @@
 # System Settings → Privacy & Security → Accessibility and add it again.
 #
 # SPOOL_SIGN_IDENTITY picks another certificate (e.g. a Developer ID).
+# SPOOL_BINARY bundles an already built binary (the release workflow's
+# universal one) instead of building one.
 set -eu
 
 cd "$(dirname "$0")/.."
-cargo build --release -p spool
+bin=${SPOOL_BINARY:-target/release/spool}
+if [ -z "${SPOOL_BINARY:-}" ]; then
+    cargo build --release -p spool
+fi
 
 app=dist/Spool.app
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
-cp target/release/spool "$app/Contents/MacOS/spool"
+cp "$bin" "$app/Contents/MacOS/spool"
 
 iconset=$(mktemp -d)/Spool.iconset
-target/release/spool icon "$iconset" >/dev/null
+"$bin" icon "$iconset" >/dev/null
 iconutil -c icns "$iconset" -o "$app/Contents/Resources/Spool.icns"
 rm -rf "$(dirname "$iconset")"
 version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
