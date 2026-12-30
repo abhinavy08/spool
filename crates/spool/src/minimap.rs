@@ -1,35 +1,75 @@
-//! The overview: a small map of the whole strip, drawn to scale. One tile per
-//! window (stacked windows split their column), the focused one in amber, and
-//! a frame around the part that is on screen.
+//! The overview, in two forms. Opened on purpose (`ctrl+opt+o`) it is a
+//! panel at the bottom of the screen: the whole strip to scale, one tile per
+//! window (stacked windows split their column) with the app's icon, name and
+//! window title, the focused window ringed and the on-screen part lit behind.
+//! As a glance after moving around it is a pill at the top: one icon per
+//! window, sized by its column, a bar under what is on screen and the focused
+//! window's name below.
 //!
-//! Everything is laid out here, in pixels, so a backend only paints rectangles
-//! and labels, and all three platforms show the same picture.
+//! Everything is laid out here, in pixels, so a backend only paints rounded
+//! rectangles, icons and text, and all three platforms show the same picture.
 
 use spool_core::{Overview, Point, Rect, Span, WindowId};
 
-/// Space around the map inside the panel; also room for the view frame.
-const PADDING: f64 = 14.0;
-/// The view frame sits this far outside the tiles it surrounds.
-const FRAME_OUTSET: f64 = 4.0;
+// The panel, in points.
+/// Space around the tiles inside the panel.
+const PADDING: f64 = 16.0;
+/// The lit on-screen area reaches this far past the tiles it holds.
+const LENS_OUTSET: f64 = 6.0;
 /// The panel is at most this share of the display wide...
 const MAX_WIDTH_SHARE: f64 = 0.8;
 /// ...and its tiles at most this tall.
-const MAX_TILE_HEIGHT: f64 = 130.0;
+const MAX_TILE_HEIGHT: f64 = 120.0;
 /// Space between stacked windows.
-const TILE_GAP: f64 = 2.0;
+const TILE_GAP: f64 = 4.0;
 /// Space between columns at minimum, however far the real gap scales down.
-const COLUMN_GAP: f64 = 10.0;
-/// Narrower tiles get no label.
+const COLUMN_GAP: f64 = 8.0;
+/// Space inside a tile around its icon and text.
+const TILE_PAD: f64 = 8.0;
+const ICON: f64 = 20.0;
+/// The row holding the icon and the app's name.
+const NAME_LINE: f64 = 20.0;
+const TITLE_LINE: f64 = 14.0;
+const LINE_GAP: f64 = 4.0;
+/// A name narrower than this isn't drawn.
 const MIN_LABEL_WIDTH: f64 = 24.0;
-/// Tiles shorter than this show only the app's name, not the window's title.
-const MIN_TITLE_HEIGHT: f64 = 32.0;
+const FOOTER: f64 = 16.0;
+const FOOTER_GAP: f64 = 14.0;
+/// Room for the footer's two hints, however short the strip.
+const MIN_PANEL_WIDTH: f64 = 380.0;
+const PANEL_RADIUS: f64 = 20.0;
+const TILE_RADIUS: f64 = 9.0;
+const PANEL_HINT: &str = "click a window to go · esc to close";
 
-/// Whether the map takes clicks. A glance after moving around must not swallow
-/// a click meant for the window underneath; a map opened on purpose is for
-/// picking from.
+// The pill, in points.
+/// One screen's width of strip.
+const PILL_SCREEN: f64 = 72.0;
+/// Every window gets at least this much, so its icon fits.
+const PILL_PER_WINDOW: f64 = 30.0;
+const PILL_TILE_HEIGHT: f64 = 30.0;
+const PILL_COLUMN_GAP: f64 = 6.0;
+const PILL_TILE_GAP: f64 = 3.0;
+const PILL_PAD_X: f64 = 12.0;
+const PILL_PAD_TOP: f64 = 9.0;
+const PILL_BAR: f64 = 3.0;
+const PILL_BAR_GAP: f64 = 4.0;
+const PILL_ICON: f64 = 18.0;
+const CAPTION: f64 = 16.0;
+const CAPTION_GAP: f64 = 6.0;
+/// Room for the focused window's name and title, however short the strip.
+const MIN_PILL_WIDTH: f64 = 320.0;
+const PILL_RADIUS: f64 = 18.0;
+/// Below the top of the usable area.
+const PILL_TOP: f64 = 12.0;
+
+/// Whether the map takes clicks, and which form it takes. A glance after
+/// moving around must not swallow a click meant for the window underneath; a
+/// map opened on purpose is for picking from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MapMode {
+    /// The pill at the top; clicks pass through.
     Glance,
+    /// The panel at the bottom; a click picks a window.
     Pinned,
 }
 
@@ -41,18 +81,82 @@ pub enum Look {
 }
 
 impl Look {
-    pub fn fill(self) -> Rgb {
+    pub fn fill(self) -> Rgba {
         match self {
-            Look::Focused => FOCUSED,
-            Look::OnScreen => ON_SCREEN,
-            Look::OffScreen => OFF_SCREEN,
+            Look::Focused => Rgba::new(WHITE, 0.20),
+            Look::OnScreen => Rgba::new(WHITE, 0.11),
+            Look::OffScreen => Rgba::new(WHITE, 0.06),
         }
     }
 
-    pub fn text(self) -> Rgb {
+    /// The app's name; a window's title is drawn fainter, at [`TITLE_ALPHA`]
+    /// of this.
+    pub fn text(self) -> Rgba {
         match self {
-            Look::Focused => PANEL,
-            Look::OnScreen | Look::OffScreen => TEXT,
+            Look::OffScreen => Rgba::new(TEXT, 0.62),
+            Look::Focused | Look::OnScreen => Rgba::new(TEXT, 1.0),
+        }
+    }
+
+    /// The ring around the focused window.
+    pub fn ring(self) -> Option<Rgb> {
+        (self == Look::Focused).then_some(ACCENT)
+    }
+
+    /// Behind the letter that stands in for an app's icon where there is none.
+    pub fn chip(self) -> Rgba {
+        Rgba::new(WHITE, 0.16)
+    }
+
+    /// [`Look::fill`] as it looks over the backdrop.
+    pub fn flat_fill(self) -> Rgb {
+        self.fill().over(BACKDROP)
+    }
+
+    /// [`Look::text`] as it looks over the tile.
+    pub fn flat_text(self) -> Rgb {
+        self.text().over(self.flat_fill())
+    }
+
+    /// [`Look::chip`] as it looks over the tile.
+    pub fn flat_chip(self) -> Rgb {
+        self.chip().over(self.flat_fill())
+    }
+}
+
+/// How the on-screen part of the strip is marked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ViewMark {
+    /// A lit area behind the tiles: draw it first.
+    Lens,
+    /// A bar under the tiles.
+    Bar,
+}
+
+impl ViewMark {
+    pub fn fill(self) -> Rgba {
+        match self {
+            ViewMark::Lens => Rgba::new(WHITE, 0.08),
+            ViewMark::Bar => Rgba::new(TEXT, 0.85),
+        }
+    }
+
+    /// A hairline around it.
+    pub fn edge(self) -> Option<Rgba> {
+        match self {
+            ViewMark::Lens => Some(Rgba::new(WHITE, 0.18)),
+            ViewMark::Bar => None,
+        }
+    }
+
+    #[cfg_attr(
+        target_os = "linux",
+        allow(dead_code, reason = "core X draws square corners")
+    )]
+    pub fn radius(self) -> f64 {
+        match self {
+            ViewMark::Lens => 14.0,
+            ViewMark::Bar => 1.5,
         }
     }
 }
@@ -69,45 +173,147 @@ impl Rgb {
     }
 }
 
-pub const PANEL: Rgb = Rgb(0x1c, 0x1c, 0x1e);
-pub const OFF_SCREEN: Rgb = Rgb(0x3a, 0x3a, 0x3e);
-pub const ON_SCREEN: Rgb = Rgb(0x62, 0x62, 0x68);
-pub const FOCUSED: Rgb = Rgb(0xf5, 0xb4, 0x3c);
-pub const TEXT: Rgb = Rgb(0xf2, 0xf2, 0xf2);
-pub const VIEW_FRAME: Rgb = Rgb(0xff, 0xff, 0xff);
+/// A colour and how opaque it is, 0.0–1.0.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Rgba {
+    pub rgb: Rgb,
+    pub alpha: f64,
+}
+
+impl Rgba {
+    pub const fn new(rgb: Rgb, alpha: f64) -> Rgba {
+        Rgba { rgb, alpha }
+    }
+
+    /// The colour as it looks over `under`, for painters without alpha.
+    pub fn over(self, under: Rgb) -> Rgb {
+        let a = self.alpha.clamp(0.0, 1.0);
+        let mix = |u: u8, o: u8| {
+            let v = f64::from(u) * (1.0 - a) + f64::from(o) * a;
+            // A blend of two bytes is a byte; floats have no TryFrom to ints,
+            // and `as` saturates, which is what we want anyway.
+            v.clamp(0.0, 255.0).round() as u8
+        };
+        Rgb(
+            mix(under.0, self.rgb.0),
+            mix(under.1, self.rgb.1),
+            mix(under.2, self.rgb.2),
+        )
+    }
+}
+
+/// Behind everything: dark, and on macOS see-through and blurred.
+pub const BACKDROP: Rgb = Rgb(0x1e, 0x1e, 0x22);
+pub const ACCENT: Rgb = Rgb(0xf5, 0xb4, 0x3c);
+pub const TEXT: Rgb = Rgb(0xf5, 0xf5, 0xf7);
+const WHITE: Rgb = Rgb(0xff, 0xff, 0xff);
+/// A window's title, as a share of its name's opacity.
+pub const TITLE_ALPHA: f64 = 0.72;
+/// The panel's footer.
+pub const HINT: Rgba = Rgba::new(TEXT, 0.7);
+
+/// Every flat colour the map uses, for painters that allocate them up front.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code, reason = "X11 only"))]
+pub fn palette() -> Vec<Rgb> {
+    let mut colors = vec![
+        BACKDROP,
+        ACCENT,
+        TEXT,
+        HINT.over(BACKDROP),
+        ViewMark::Lens.fill().over(BACKDROP),
+        ViewMark::Bar.fill().over(BACKDROP),
+    ];
+    colors.extend(ViewMark::Lens.edge().map(|e| e.over(BACKDROP)));
+    for look in [Look::Focused, Look::OnScreen, Look::OffScreen] {
+        let title = Rgba::new(TEXT, look.text().alpha * TITLE_ALPHA);
+        colors.extend([
+            look.flat_fill(),
+            look.flat_text(),
+            look.flat_chip(),
+            title.over(look.flat_fill()),
+        ]);
+    }
+    colors
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Tile {
     /// Panel-local, top-left origin.
     pub rect: Rect,
-    /// Empty when the tile is too narrow to hold one.
+    pub radius: f64,
+    /// The app's name; empty when the tile has no room for it.
     pub label: String,
-    /// The window's title (a browser's tab), shown under the label; empty
-    /// when there's none or the tile is too short for a second line.
+    /// The window's title (a browser's tab); empty when there's none or no
+    /// room for it.
     pub title: String,
     pub window: WindowId,
     pub look: Look,
+    /// For finding the app's icon.
+    pub app_id: String,
+    /// Stands in for the icon where there is none.
+    pub letter: String,
+    /// Where the icon goes, if there's room.
+    pub icon: Option<Rect>,
+    /// One line for the name, left-aligned and centred vertically.
+    pub name_rect: Rect,
+    /// One line for the title, when the tile is tall enough.
+    pub title_rect: Option<Rect>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Align {
+    Left,
+    Center,
+    Right,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tone {
+    /// The pill's caption: medium weight, full strength.
+    Strong,
+    /// The panel's footer: small and faint.
+    Hint,
+}
+
+/// A line of text that isn't on a tile.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Note {
+    pub rect: Rect,
+    pub text: String,
+    pub align: Align,
+    pub tone: Tone,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Minimap {
     /// Where the panel goes, in global top-left coordinates.
     pub frame: Rect,
+    /// The backdrop's corners.
+    pub radius: f64,
     pub tiles: Vec<Tile>,
-    /// The on-screen part of the strip, panel-local: draw as an outline.
+    /// The on-screen part of the strip, panel-local.
     pub view: Rect,
+    pub view_mark: ViewMark,
+    pub notes: Vec<Note>,
     pub mode: MapMode,
     /// Screen pixels per point, for sizing text and lines when drawing.
     pub scale: f64,
 }
 
 impl Minimap {
-    /// Lays out the map for a strip, at the bottom of its display. `ui_scale`
-    /// is screen pixels per point (2.0 on a 200% Windows display); sizes below
-    /// are in points.
+    /// Lays out the map for a strip: the panel when pinned, the pill when
+    /// glancing. `ui_scale` is screen pixels per point (2.0 on a 200% Windows
+    /// display); sizes above are in points.
     pub fn new(overview: &Overview, mode: MapMode, ui_scale: f64) -> Minimap {
         let k = ui_scale.max(0.5);
-        let (padding, outset, gap) = (PADDING * k, FRAME_OUTSET * k, TILE_GAP * k);
+        match mode {
+            MapMode::Pinned => Minimap::panel(overview, k),
+            MapMode::Glance => Minimap::pill(overview, k),
+        }
+    }
+
+    fn panel(overview: &Overview, k: f64) -> Minimap {
+        let (padding, outset, gap) = (PADDING * k, LENS_OUTSET * k, TILE_GAP * k);
         let column_gap = COLUMN_GAP * k;
         let area = overview.area;
         let view = overview.view;
@@ -119,9 +325,8 @@ impl Minimap {
         let finish = strip_end.max(end(view));
         let length = (finish - start).max(1.0);
         // Columns are drawn to scale, but always at least `column_gap` apart, so
-        // the view frame has room to sit between them.
-        let gaps =
-            column_gap * f64::from(u32::try_from(columns.len().saturating_sub(1)).unwrap_or(0));
+        // the lit area has room to end between them.
+        let gaps = column_gap * count(columns.len().saturating_sub(1));
         let scale = ((area.width * MAX_WIDTH_SHARE - 2.0 * padding - gaps) / length)
             .max(0.0)
             .min(MAX_TILE_HEIGHT * k / area.height.max(1.0));
@@ -133,50 +338,61 @@ impl Minimap {
             padding,
             column_gap,
         );
+        let content = ruler.x(finish) + padding;
+        let width = content.max(MIN_PANEL_WIDTH * k).min(area.width);
+        // A short strip sits in the middle of a panel kept wide for the footer.
+        let shift = ((width - content) / 2.0).max(0.0);
 
         let tiles = columns
             .iter()
             .flat_map(|column| {
                 let on_screen = overlaps(column.span, view);
-                let x = ruler.x(column.span.x);
+                let x = ruler.x(column.span.x) + shift;
                 let width = (column.span.width * scale).max(1.0);
                 let rows = u32::try_from(column.windows.len()).unwrap_or(1).max(1);
                 let height = (tile_height - gap * f64::from(rows - 1)) / f64::from(rows);
                 (0u32..).zip(&column.windows).map(move |(row, window)| {
-                    let look = match (window.focused, on_screen) {
-                        (true, _) => Look::Focused,
-                        (false, true) => Look::OnScreen,
-                        (false, false) => Look::OffScreen,
-                    };
-                    let label = if width >= MIN_LABEL_WIDTH * k {
-                        label(&window.app_name)
-                    } else {
-                        String::new()
-                    };
-                    Tile {
-                        rect: Rect::new(
-                            x,
-                            padding + f64::from(row) * (height + gap),
-                            width,
-                            height,
-                        ),
-                        label,
-                        title: String::new(),
-                        window: window.id,
-                        look,
-                    }
+                    let rect =
+                        Rect::new(x, padding + f64::from(row) * (height + gap), width, height);
+                    tile(window, on_screen, rect, k)
                 })
             })
             .collect();
 
-        let size = (ruler.x(finish) + padding, tile_height + 2.0 * padding);
+        let footer_y = padding + tile_height + FOOTER_GAP * k;
+        let footer = Rect::new(padding, footer_y, width - 2.0 * padding, FOOTER * k);
+        let mut notes = Vec::new();
+        if overview.workspaces > 1 {
+            notes.push(Note {
+                rect: footer,
+                text: format!(
+                    "Workspace {} of {}",
+                    overview.workspace + 1,
+                    overview.workspaces
+                ),
+                align: Align::Left,
+                tone: Tone::Hint,
+            });
+        }
+        notes.push(Note {
+            rect: footer,
+            text: PANEL_HINT.to_owned(),
+            align: if overview.workspaces > 1 {
+                Align::Right
+            } else {
+                Align::Center
+            },
+            tone: Tone::Hint,
+        });
+
+        let height = footer.max_y() + padding * 0.75;
         let frame = Rect::new(
-            (area.x + (area.width - size.0) / 2.0).round(),
-            (area.max_y() - size.1 - area.height * 0.08).round(),
-            size.0.round(),
-            size.1.round(),
+            (area.x + (area.width - width) / 2.0).round(),
+            (area.max_y() - height - area.height * 0.08).round(),
+            width.round(),
+            height.round(),
         );
-        let (left, right) = (ruler.x(view.x), ruler.x(end(view)));
+        let (left, right) = (ruler.x(view.x) + shift, ruler.x(end(view)) + shift);
         let view = Rect::new(
             left - outset,
             padding - outset,
@@ -185,9 +401,112 @@ impl Minimap {
         );
         Minimap {
             frame,
+            radius: PANEL_RADIUS * k,
             tiles,
             view,
-            mode,
+            view_mark: ViewMark::Lens,
+            notes,
+            mode: MapMode::Pinned,
+            scale: k,
+        }
+    }
+
+    fn pill(overview: &Overview, k: f64) -> Minimap {
+        let area = overview.area;
+        let screen = overview.view.width.max(1.0);
+        let columns = &overview.columns;
+        let (column_gap, tile_gap, pad) = (PILL_COLUMN_GAP * k, PILL_TILE_GAP * k, PILL_PAD_X * k);
+        // Each column to scale, but wide enough for its windows' icons.
+        let natural: Vec<f64> = columns
+            .iter()
+            .map(|c| {
+                let n = count(c.windows.len().max(1));
+                (c.span.width / screen * PILL_SCREEN * k)
+                    .max(n * PILL_PER_WINDOW * k + (n - 1.0) * tile_gap)
+            })
+            .collect();
+        let gaps = column_gap * count(columns.len().saturating_sub(1));
+        let room = area.width * MAX_WIDTH_SHARE - 2.0 * pad - gaps;
+        let total: f64 = natural.iter().sum();
+        // A very long strip shrinks to fit; its icons drop out once too small.
+        let fit = if total > room && total > 0.0 {
+            (room / total).max(0.0)
+        } else {
+            1.0
+        };
+        let content = 2.0 * pad + gaps + total * fit;
+        let width = content.max(MIN_PILL_WIDTH * k).min(area.width);
+        let mut x = pad + ((width - content) / 2.0).max(0.0);
+        let top = PILL_PAD_TOP * k;
+        let height = PILL_TILE_HEIGHT * k;
+        let icon = PILL_ICON * k;
+        let mut tiles = Vec::new();
+        let (mut bar_left, mut bar_right) = (None, 0.0_f64);
+        for (column, natural) in columns.iter().zip(&natural) {
+            let column_width = natural * fit;
+            let on_screen = overlaps(column.span, overview.view);
+            if on_screen {
+                bar_left.get_or_insert(x);
+                bar_right = x + column_width;
+            }
+            let n = count(column.windows.len().max(1));
+            let each = ((column_width - (n - 1.0) * tile_gap) / n).max(1.0);
+            for (i, window) in (0u32..).zip(&column.windows) {
+                let rect = Rect::new(x + f64::from(i) * (each + tile_gap), top, each, height);
+                let mut tile = tile(window, on_screen, rect, k);
+                tile.radius = 8.0 * k;
+                tile.label = String::new();
+                tile.title_rect = None;
+                tile.name_rect = Rect::new(rect.x, rect.y, 0.0, 0.0);
+                tile.icon = (each >= icon + 4.0 * k).then(|| {
+                    Rect::new(
+                        rect.x + (each - icon) / 2.0,
+                        rect.y + (height - icon) / 2.0,
+                        icon,
+                        icon,
+                    )
+                });
+                tiles.push(tile);
+            }
+            x += column_width + column_gap;
+        }
+        let bar_y = top + height + PILL_BAR_GAP * k;
+        let inset = 4.0 * k;
+        let view = match bar_left {
+            Some(left) => Rect::new(
+                left + inset,
+                bar_y,
+                (bar_right - left - 2.0 * inset).max(PILL_BAR * k),
+                PILL_BAR * k,
+            ),
+            None => Rect::new(pad, bar_y, 0.0, PILL_BAR * k),
+        };
+        let caption_y = bar_y + PILL_BAR * k + CAPTION_GAP * k;
+        let focused = columns.iter().flat_map(|c| &c.windows).find(|w| w.focused);
+        let notes = focused
+            .map(|w| Note {
+                rect: Rect::new(pad, caption_y, width - 2.0 * pad, CAPTION * k),
+                text: label(&w.app_name),
+                align: Align::Center,
+                tone: Tone::Strong,
+            })
+            .into_iter()
+            .collect();
+        let frame_height = caption_y + CAPTION * k + PILL_PAD_TOP * k;
+        let frame = Rect::new(
+            (area.x + (area.width - width) / 2.0).round(),
+            (area.y + PILL_TOP * k).round(),
+            width.round(),
+            frame_height.round(),
+        );
+        Minimap {
+            frame,
+            radius: PILL_RADIUS * k,
+            tiles,
+            view,
+            view_mark: ViewMark::Bar,
+            notes,
+            mode: MapMode::Glance,
             scale: k,
         }
     }
@@ -199,6 +518,80 @@ impl Minimap {
             .find(|tile| tile.rect.contains(at))
             .map(|tile| tile.window)
     }
+}
+
+/// A panel tile: the icon and name on one row at the top, the title under
+/// them when the tile is tall enough, the name alone when it's very short.
+fn tile(window: &spool_core::OverviewWindow, on_screen: bool, rect: Rect, k: f64) -> Tile {
+    let look = match (window.focused, on_screen) {
+        (true, _) => Look::Focused,
+        (false, true) => Look::OnScreen,
+        (false, false) => Look::OffScreen,
+    };
+    let name = label(&window.app_name);
+    let letter = name
+        .chars()
+        .next()
+        .map(|c| c.to_uppercase().collect())
+        .unwrap_or_default();
+    let tight = rect.height < (2.0 * TILE_PAD + NAME_LINE) * k;
+    let pad = if tight { 3.0 * k } else { TILE_PAD * k };
+    let (icon_size, line) = (ICON * k, NAME_LINE * k);
+    let inner = rect.width - 2.0 * pad;
+    let has_title = !tight && rect.height >= 2.0 * pad + line + (LINE_GAP + TITLE_LINE) * k;
+    // The icon-and-name row, and the title under it, centred as a block.
+    let block = line
+        + if has_title {
+            (LINE_GAP + TITLE_LINE) * k
+        } else {
+            0.0
+        };
+    let top = rect.y + ((rect.height - block) / 2.0).max(pad);
+    let icon = (!tight && inner >= icon_size + 30.0 * k).then(|| {
+        Rect::new(
+            rect.x + pad,
+            top + (line - icon_size) / 2.0,
+            icon_size,
+            icon_size,
+        )
+    });
+    let name_x = icon.map_or(rect.x + pad, |i| i.max_x() + 6.0 * k);
+    let name_rect = if tight {
+        Rect::new(rect.x + pad, rect.y, inner.max(0.0), rect.height)
+    } else {
+        Rect::new(name_x, top, (rect.max_x() - pad - name_x).max(0.0), line)
+    };
+    let title_rect = has_title.then(|| {
+        Rect::new(
+            rect.x + pad,
+            top + line + LINE_GAP * k,
+            inner.max(0.0),
+            TITLE_LINE * k,
+        )
+    });
+    let label = if name_rect.width >= MIN_LABEL_WIDTH * k {
+        name
+    } else {
+        String::new()
+    };
+    Tile {
+        rect,
+        radius: TILE_RADIUS.min(rect.width / 2.0).min(rect.height / 2.0) * k,
+        title_rect: title_rect.filter(|_| !label.is_empty()),
+        label,
+        title: String::new(),
+        window: window.id,
+        look,
+        app_id: window.app_id.clone(),
+        letter,
+        icon,
+        name_rect,
+    }
+}
+
+/// A count as a float, for arithmetic on sizes.
+fn count(n: usize) -> f64 {
+    f64::from(u32::try_from(n).unwrap_or(u32::MAX))
 }
 
 /// Maps strip coordinates to map pixels: to scale inside columns, with each
@@ -273,15 +666,29 @@ fn overlaps(a: Span, b: Span) -> bool {
 }
 
 impl Minimap {
-    /// Adds each window's title, from `title_of`, to the tiles with room for
-    /// a second line.
+    /// Adds each window's title, from `title_of`: on the panel to the tiles
+    /// with room for a second line, on the pill to the caption.
     pub fn with_titles(mut self, mut title_of: impl FnMut(WindowId) -> Option<String>) -> Minimap {
-        let min_height = MIN_TITLE_HEIGHT * self.scale;
-        for tile in &mut self.tiles {
-            if !tile.label.is_empty() && tile.rect.height >= min_height {
-                tile.title = title_of(tile.window)
-                    .map(|title| tidy_title(&title, &tile.label))
-                    .unwrap_or_default();
+        match self.mode {
+            MapMode::Pinned => {
+                for tile in &mut self.tiles {
+                    if tile.title_rect.is_some() {
+                        tile.title = title_of(tile.window)
+                            .map(|title| tidy_title(&title, &tile.label))
+                            .unwrap_or_default();
+                    }
+                }
+            }
+            MapMode::Glance => {
+                let focused = self.tiles.iter().find(|t| t.look == Look::Focused);
+                if let (Some(tile), Some(note)) = (focused, self.notes.first_mut()) {
+                    let title = title_of(tile.window)
+                        .map(|title| tidy_title(&title, &note.text))
+                        .unwrap_or_default();
+                    if !title.is_empty() {
+                        note.text = format!("{} — {title}", note.text);
+                    }
+                }
             }
         }
         self
@@ -331,6 +738,7 @@ mod tests {
     fn window(id: u64, name: &str, focused: bool) -> OverviewWindow {
         OverviewWindow {
             id: WindowId(id),
+            app_id: format!("app.{name}"),
             app_name: name.to_owned(),
             focused,
         }
@@ -357,11 +765,13 @@ mod tests {
                 x: 505.0,
                 width: 1000.0,
             },
+            workspace: 0,
+            workspaces: 2,
         }
     }
 
     #[test]
-    fn the_map_shows_every_window_and_marks_what_is_on_screen() {
+    fn the_panel_shows_every_window_and_lights_what_is_on_screen() {
         let map = Minimap::new(&overview(), MapMode::Pinned, 1.0);
         let looks: Vec<(u64, Look)> = map.tiles.iter().map(|t| (t.window.0, t.look)).collect();
         assert_eq!(
@@ -379,10 +789,46 @@ mod tests {
         assert_eq!(top.x, bottom.x);
         assert!(top.max_y() < bottom.y);
         assert_eq!(map.tiles[2].label, "chrome");
-        // The view frame surrounds exactly the on-screen tiles.
+        assert_eq!(map.tiles[2].app_id, "app.chrome.exe");
+        // The lit area holds exactly the on-screen tiles.
+        assert_eq!(map.view_mark, ViewMark::Lens);
         assert!(map.view.x < map.tiles[1].rect.x);
         assert!(map.view.max_x() > map.tiles[3].rect.max_x());
         assert!(map.view.max_x() < map.tiles[4].rect.x);
+        // Only the focused window is ringed.
+        let ringed: Vec<u64> = map
+            .tiles
+            .iter()
+            .filter(|t| t.look.ring().is_some())
+            .map(|t| t.window.0)
+            .collect();
+        assert_eq!(ringed, [2]);
+        // The footer says which workspace this is.
+        assert_eq!(map.notes[0].text, "Workspace 1 of 2");
+    }
+
+    #[test]
+    fn a_tile_holds_its_icon_name_and_title_inside_it() {
+        let map = Minimap::new(&overview(), MapMode::Pinned, 1.0);
+        for tile in &map.tiles {
+            let inside = |r: Rect| {
+                r.x >= tile.rect.x
+                    && r.y >= tile.rect.y
+                    && r.max_x() <= tile.rect.max_x() + 0.01
+                    && r.max_y() <= tile.rect.max_y() + 0.01
+            };
+            assert!(tile.icon.is_none_or(inside), "{tile:?}");
+            assert!(inside(tile.name_rect), "{tile:?}");
+            assert!(tile.title_rect.is_none_or(inside), "{tile:?}");
+            if let Some(icon) = tile.icon {
+                assert!(
+                    tile.name_rect.x >= icon.max_x(),
+                    "the name follows the icon"
+                );
+            }
+        }
+        // A whole column is tall enough for a title; so is half of one.
+        assert!(map.tiles.iter().all(|t| t.title_rect.is_some()));
     }
 
     #[test]
@@ -416,26 +862,77 @@ mod tests {
             asked += 1;
             Some("title".to_owned())
         });
-        assert!(map.tiles.iter().all(|t| t.rect.height < MIN_TITLE_HEIGHT));
+        assert!(map.tiles.iter().all(|t| t.title_rect.is_none()));
         assert_eq!(asked, 0);
     }
 
     #[test]
-    fn the_map_fits_its_display_and_sits_at_the_bottom() {
-        let map = Minimap::new(&overview(), MapMode::Glance, 1.0);
+    fn the_panel_fits_its_display_and_sits_at_the_bottom() {
+        let map = Minimap::new(&overview(), MapMode::Pinned, 1.0);
         assert!(map.frame.width <= 800.0 + 1.0, "{:?}", map.frame);
         assert!(map.frame.x >= 0.0 && map.frame.max_x() <= 1000.0);
         assert!(map.frame.y > 400.0 && map.frame.max_y() < 800.0);
+        let inside =
+            |r: Rect| r.x >= 0.0 && r.max_x() <= map.frame.width && r.max_y() <= map.frame.height;
+        assert!(map.tiles.iter().all(|t| inside(t.rect)) && inside(map.view));
+        assert!(map.notes.iter().all(|n| inside(n.rect)));
+    }
+
+    #[test]
+    fn the_glance_is_a_pill_at_the_top_naming_the_focused_window() {
+        let titles = HashMap::from([(2, "~/codes/spool")]);
+        let map = Minimap::new(&overview(), MapMode::Glance, 1.0)
+            .with_titles(|id| titles.get(&id.0).map(|t| (*t).to_owned()));
+        assert!(map.frame.y < 100.0, "{:?}", map.frame);
+        assert!(map.frame.x >= 0.0 && map.frame.max_x() <= 1000.0);
+        // One icon per window, in strip order, stacked windows side by side.
+        let order: Vec<u64> = map.tiles.iter().map(|t| t.window.0).collect();
+        assert_eq!(order, [1, 2, 3, 4, 5]);
+        assert!(
+            map.tiles
+                .windows(2)
+                .all(|p| p[0].rect.max_x() < p[1].rect.x)
+        );
+        assert!(
+            map.tiles
+                .iter()
+                .all(|t| t.icon.is_some() && t.label.is_empty())
+        );
+        // The bar runs under the on-screen columns only.
+        assert_eq!(map.view_mark, ViewMark::Bar);
+        assert!(map.view.x > map.tiles[0].rect.max_x());
+        assert!(map.view.x >= map.tiles[1].rect.x);
+        assert!(map.view.max_x() <= map.tiles[3].rect.max_x());
+        assert!(map.view.max_x() < map.tiles[4].rect.x);
+        assert!(map.view.y > map.tiles[0].rect.max_y());
+        assert_eq!(map.notes[0].text, "Terminal — ~/codes/spool");
         let inside = |r: Rect| r.x >= 0.0 && r.max_x() <= map.frame.width;
         assert!(map.tiles.iter().all(|t| inside(t.rect)) && inside(map.view));
+    }
+
+    #[test]
+    fn a_long_strip_shrinks_the_pill_to_fit_its_display() {
+        let mut long = overview();
+        long.columns = (0..60u32)
+            .map(|i| OverviewColumn {
+                span: Span {
+                    x: f64::from(i) * 505.0,
+                    width: 495.0,
+                },
+                windows: vec![window(u64::from(i) + 1, "Terminal", i == 0)],
+            })
+            .collect();
+        let map = Minimap::new(&long, MapMode::Glance, 1.0);
+        assert!(map.frame.width <= 1000.0, "{:?}", map.frame);
+        assert!(map.tiles.iter().all(|t| t.rect.max_x() <= map.frame.width));
     }
 
     #[test]
     fn a_high_dpi_display_gets_a_bigger_map() {
         let mut big = overview();
         big.area = Rect::new(0.0, 0.0, 2000.0, 1600.0);
-        let plain = Minimap::new(&big, MapMode::Glance, 1.0);
-        let scaled = Minimap::new(&big, MapMode::Glance, 2.0);
+        let plain = Minimap::new(&big, MapMode::Pinned, 1.0);
+        let scaled = Minimap::new(&big, MapMode::Pinned, 2.0);
         assert!(scaled.frame.height > 1.8 * plain.frame.height);
     }
 

@@ -526,23 +526,40 @@ pub fn preview_ui() -> Result<(), Report<PlatformError>> {
         "main.rs — spool",
         "Inbox (3)",
     ];
+    let title_of = |id: spool_core::WindowId| {
+        let index = usize::try_from(id.0).ok()?.checked_sub(1)?;
+        titles.get(index).map(|t| (*t).to_owned())
+    };
     let map = crate::minimap::Minimap::new(
         &sample_overview(screen),
         crate::minimap::MapMode::Pinned,
         1.0,
     )
-    .with_titles(|id| {
-        let index = usize::try_from(id.0).ok()?.checked_sub(1)?;
-        titles.get(index).map(|t| (*t).to_owned())
-    });
+    .with_titles(title_of);
     let map_panel = chrome::MapPanel::new(mtm, inbox.clone());
     map_panel.show(&map);
+    // And the pill that flashes up after moving around.
+    // Below the menu bar, as a real display's usable area would put it.
+    let below_menu_bar = spool_core::Rect::new(
+        screen.x,
+        screen.y + 40.0,
+        screen.width,
+        screen.height - 40.0,
+    );
+    let glance = crate::minimap::Minimap::new(
+        &sample_overview(below_menu_bar),
+        crate::minimap::MapMode::Glance,
+        1.0,
+    )
+    .with_titles(title_of);
+    let pill = chrome::MapPanel::new(mtm, Rc::new(Inbox::default()));
+    pill.show(&glance);
     // The active-window border, around a made-up window.
     let border = chrome::BorderPanel::new(mtm);
     border.show(&crate::ui::FocusBorder {
         window: spool_core::WindowId(0),
         frame: spool_core::Rect::new(screen.x + 200.0, screen.y + 150.0, 700.0, 450.0),
-        color: crate::minimap::FOCUSED,
+        color: crate::minimap::ACCENT,
         width: crate::ui::FOCUS_BORDER_WIDTH,
     });
     pump_events(mtm, 8.0);
@@ -559,12 +576,12 @@ pub fn preview_ui() -> Result<(), Report<PlatformError>> {
 fn sample_overview(screen: spool_core::Rect) -> spool_core::Overview {
     use spool_core::{OverviewColumn, OverviewWindow, Span, WindowId};
     let half = (screen.width - 10.0) / 2.0;
-    let names: [&[&str]; 5] = [
-        &["Slack"],
-        &["Terminal"],
-        &["Safari", "Notes"],
-        &["Code"],
-        &["Mail"],
+    let names: [&[(&str, &str)]; 5] = [
+        &[("Slack", "com.tinyspeck.slackmacgap")],
+        &[("Terminal", "com.apple.Terminal")],
+        &[("Safari", "com.apple.Safari"), ("Notes", "com.apple.Notes")],
+        &[("Code", "com.microsoft.VSCode")],
+        &[("Mail", "com.apple.mail")],
     ];
     let mut id = 0;
     let columns = (0u32..)
@@ -576,10 +593,11 @@ fn sample_overview(screen: spool_core::Rect) -> spool_core::Overview {
             },
             windows: apps
                 .iter()
-                .map(|name| {
+                .map(|(name, app_id)| {
                     id += 1;
                     OverviewWindow {
                         id: WindowId(id),
+                        app_id: (*app_id).to_owned(),
                         app_name: (*name).to_owned(),
                         focused: *name == "Terminal",
                     }
@@ -594,6 +612,8 @@ fn sample_overview(screen: spool_core::Rect) -> spool_core::Overview {
             x: half + 10.0,
             width: screen.width,
         },
+        workspace: 0,
+        workspaces: 2,
     }
 }
 

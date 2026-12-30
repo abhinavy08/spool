@@ -18,10 +18,11 @@ use windows::Win32::Graphics::Dwm::{
 };
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateFontW, CreatePen, CreateSolidBrush,
-    DEFAULT_CHARSET, DT_BOTTOM, DT_CENTER, DT_END_ELLIPSIS, DT_NOPREFIX, DT_SINGLELINE, DT_TOP,
-    DT_VCENTER, DeleteObject, DrawTextW, EndPaint, FW_NORMAL, FW_SEMIBOLD, FillRect,
-    GetStockObject, HDC, HFONT, InvalidateRect, NULL_BRUSH, NULL_PEN, OUT_DEFAULT_PRECIS,
-    PAINTSTRUCT, PS_SOLID, RoundRect, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
+    DEFAULT_CHARSET, DRAW_TEXT_FORMAT, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT,
+    DT_SINGLELINE, DT_VCENTER, DeleteObject, DrawTextW, EndPaint, FONT_WEIGHT, FW_NORMAL,
+    FW_SEMIBOLD, FillRect, GetStockObject, HDC, HFONT, InvalidateRect, NULL_PEN,
+    OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, RoundRect, SelectObject, SetBkMode, SetTextColor,
+    TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
@@ -29,7 +30,9 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::w;
 
 use super::{WM_SPOOL_MAP_CLICK, px};
-use crate::minimap::{MapMode, Minimap, PANEL, Rgb, VIEW_FRAME};
+use crate::minimap::{
+    Align, BACKDROP, HINT, MapMode, Minimap, Rgb, Rgba, TEXT, TITLE_ALPHA, Tone, ViewMark,
+};
 
 fn colorref(Rgb(r, g, b): Rgb) -> COLORREF {
     COLORREF(u32::from(r) | (u32::from(g) << 8) | (u32::from(b) << 16))
@@ -185,21 +188,9 @@ unsafe extern "system" fn map_wndproc(
     }
 }
 
-/// Which line of a tile's text.
-#[derive(Clone, Copy)]
-enum Line {
-    Name,
-    Title,
-}
-
-/// The app name's font, or with [`Line::Title`] the smaller, lighter one for
-/// the window's title.
-fn label_font(scale: f64, line: Line) -> HFONT {
-    let (size, weight) = match line {
-        Line::Name => (14.0, FW_SEMIBOLD),
-        Line::Title => (12.0, FW_NORMAL),
-    };
-    // SAFETY: plain font creation; the caller deletes it.
+/// A Segoe UI font `size` points tall at `scale`; the caller deletes it.
+fn font(scale: f64, size: f64, weight: FONT_WEIGHT) -> HFONT {
+    // SAFETY: plain font creation.
     unsafe {
         CreateFontW(
             -px(size * scale),
@@ -220,6 +211,61 @@ fn label_font(scale: f64, line: Line) -> HFONT {
     }
 }
 
+/// A filled rounded rectangle, outlined in `edge` (colour, width) if given.
+///
+/// # Safety
+/// `dc` is a live device context.
+unsafe fn round_rect(
+    dc: HDC,
+    r: spool_core::Rect,
+    fill: Rgb,
+    edge: Option<(Rgb, f64)>,
+    radius: f64,
+) {
+    let r = win_rect(r);
+    let d = px(2.0 * radius);
+    // SAFETY: every object created here is selected out again and deleted.
+    unsafe {
+        let brush = CreateSolidBrush(colorref(fill));
+        let pen = edge.map(|(color, width)| CreatePen(PS_SOLID, px(width).max(1), colorref(color)));
+        let old_brush = SelectObject(dc, brush.into());
+        let old_pen = SelectObject(dc, pen.map_or(GetStockObject(NULL_PEN), Into::into));
+        _ = RoundRect(dc, r.left, r.top, r.right + 1, r.bottom + 1, d, d);
+        SelectObject(dc, old_pen);
+        SelectObject(dc, old_brush);
+        _ = DeleteObject(brush.into());
+        if let Some(pen) = pen {
+            _ = DeleteObject(pen.into());
+        }
+    }
+}
+
+/// One line of text in `area`, centred vertically, cut short with an ellipsis.
+///
+/// # Safety
+/// `dc` is a live device context.
+unsafe fn line(dc: HDC, text: &str, area: spool_core::Rect, font: HFONT, color: Rgb, align: Align) {
+    let align: DRAW_TEXT_FORMAT = match align {
+        Align::Left => DT_LEFT,
+        Align::Center => DT_CENTER,
+        Align::Right => DT_RIGHT,
+    };
+    let mut area = win_rect(area);
+    let mut text: Vec<u16> = text.encode_utf16().collect();
+    // SAFETY: the font is selected out again before returning.
+    unsafe {
+        let old = SelectObject(dc, font.into());
+        SetTextColor(dc, colorref(color));
+        DrawTextW(
+            dc,
+            &mut text,
+            &mut area,
+            align | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+        );
+        SelectObject(dc, old);
+    }
+}
+
 unsafe fn paint(hwnd: HWND, map: Option<&Minimap>) {
     // SAFETY: Begin/EndPaint bracket the drawing; every GDI object we create is
     // selected out again and deleted.
@@ -228,74 +274,78 @@ unsafe fn paint(hwnd: HWND, map: Option<&Minimap>) {
         let dc: HDC = BeginPaint(hwnd, &mut ps);
         let mut client = RECT::default();
         _ = GetClientRect(hwnd, &mut client);
-        let background = CreateSolidBrush(colorref(PANEL));
+        let background = CreateSolidBrush(colorref(BACKDROP));
         FillRect(dc, &client, background);
         _ = DeleteObject(background.into());
         if let Some(map) = map {
-            let scale = map.scale;
-            let radius = px(8.0 * scale);
-            let old_pen = SelectObject(dc, GetStockObject(NULL_PEN));
-            let font = label_font(scale, Line::Name);
-            let title_font = label_font(scale, Line::Title);
-            let old_font = SelectObject(dc, font.into());
+            let k = map.scale;
             SetBkMode(dc, TRANSPARENT);
+            let name_font = font(k, 13.0, FW_SEMIBOLD);
+            let title_font = font(k, 12.0, FW_NORMAL);
+            let hint_font = font(k, 12.0, FW_NORMAL);
+            let mark = |dc| {
+                round_rect(
+                    dc,
+                    map.view,
+                    map.view_mark.fill().over(BACKDROP),
+                    map.view_mark.edge().map(|e| (e.over(BACKDROP), k)),
+                    map.view_mark.radius() * k,
+                );
+            };
+            if map.view_mark == ViewMark::Lens {
+                mark(dc);
+            }
             for tile in &map.tiles {
-                let r = win_rect(tile.rect);
-                let brush = CreateSolidBrush(colorref(tile.look.fill()));
-                let old_brush = SelectObject(dc, brush.into());
-                _ = RoundRect(dc, r.left, r.top, r.right + 1, r.bottom + 1, radius, radius);
-                SelectObject(dc, old_brush);
-                _ = DeleteObject(brush.into());
+                let look = tile.look;
+                let ring = look.ring().map(|c| (c, 2.0 * k));
+                round_rect(dc, tile.rect, look.flat_fill(), ring, tile.radius);
+                // No icons from GDI: the app's first letter on a chip instead.
+                if let Some(at) = tile.icon {
+                    round_rect(dc, at, look.flat_chip(), None, 5.0 * k);
+                    line(
+                        dc,
+                        &tile.letter,
+                        at,
+                        name_font,
+                        look.flat_text(),
+                        Align::Center,
+                    );
+                }
                 if !tile.label.is_empty() {
-                    SetTextColor(dc, colorref(tile.look.text()));
-                    let inset = px(3.0 * scale);
-                    let area = RECT {
-                        left: r.left + inset,
-                        right: r.right - inset,
-                        ..r
-                    };
-                    let format = DT_CENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX;
-                    let draw = |text: &str, mut area: RECT, align| {
-                        let mut text: Vec<u16> = text.encode_utf16().collect();
-                        DrawTextW(dc, &mut text, &mut area, format | align);
-                    };
-                    if tile.title.is_empty() {
-                        draw(&tile.label, area, DT_VCENTER);
-                    } else {
-                        // The name just above the middle, the title just below.
-                        let middle = (area.top + area.bottom) / 2;
-                        draw(
-                            &tile.label,
-                            RECT {
-                                bottom: middle,
-                                ..area
-                            },
-                            DT_BOTTOM,
-                        );
-                        SelectObject(dc, title_font.into());
-                        draw(
-                            &tile.title,
-                            RECT {
-                                top: middle,
-                                ..area
-                            },
-                            DT_TOP,
-                        );
-                        SelectObject(dc, font.into());
-                    }
+                    line(
+                        dc,
+                        &tile.label,
+                        tile.name_rect,
+                        name_font,
+                        look.flat_text(),
+                        Align::Left,
+                    );
+                }
+                if let Some(at) = tile.title_rect.filter(|_| !tile.title.is_empty()) {
+                    let faint = Rgba::new(TEXT, look.text().alpha * TITLE_ALPHA);
+                    line(
+                        dc,
+                        &tile.title,
+                        at,
+                        title_font,
+                        faint.over(look.flat_fill()),
+                        Align::Left,
+                    );
                 }
             }
-            let pen = CreatePen(PS_SOLID, px(2.0 * scale), colorref(VIEW_FRAME));
-            SelectObject(dc, pen.into());
-            let old_brush = SelectObject(dc, GetStockObject(NULL_BRUSH));
-            let v = win_rect(map.view);
-            _ = RoundRect(dc, v.left, v.top, v.right, v.bottom, radius + 4, radius + 4);
-            SelectObject(dc, old_brush);
-            SelectObject(dc, old_font);
-            SelectObject(dc, old_pen);
-            _ = DeleteObject(font.into());
+            if map.view_mark == ViewMark::Bar {
+                mark(dc);
+            }
+            for note in &map.notes {
+                let (font, color) = match note.tone {
+                    Tone::Strong => (name_font, TEXT),
+                    Tone::Hint => (hint_font, HINT.over(BACKDROP)),
+                };
+                line(dc, &note.text, note.rect, font, color, note.align);
+            }
+            _ = DeleteObject(name_font.into());
             _ = DeleteObject(title_font.into());
-            _ = DeleteObject(pen.into());
+            _ = DeleteObject(hint_font.into());
         }
         _ = EndPaint(hwnd, &ps);
     }

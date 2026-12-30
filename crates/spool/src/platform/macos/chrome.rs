@@ -5,6 +5,8 @@
 //! any app without disturbing it. It belongs to Spool's own (accessory) process,
 //! which the window list skips, so Spool never tries to tile it.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use objc2::rc::Retained;
@@ -13,10 +15,13 @@ use objc2::{
     AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel,
 };
 use objc2_app_kit::{
-    NSBackingStoreType, NSBox, NSBoxType, NSColor, NSEvent, NSFont, NSFontWeightMedium,
-    NSFontWeightRegular, NSImage, NSLineBreakMode, NSMenu, NSMenuItem, NSPanel, NSScreen,
-    NSStatusBar, NSStatusItem, NSStatusWindowLevel, NSTextAlignment, NSTextField, NSTitlePosition,
-    NSVariableStatusItemLength, NSView, NSWindowCollectionBehavior, NSWindowStyleMask,
+    NSAppearance, NSAppearanceCustomization, NSAppearanceNameDarkAqua, NSBackingStoreType, NSBox,
+    NSBoxType, NSColor, NSEvent, NSFont, NSFontWeightMedium, NSFontWeightRegular,
+    NSFontWeightSemibold, NSImage, NSImageScaling, NSImageView, NSLineBreakMode, NSMenu,
+    NSMenuItem, NSPanel, NSScreen, NSStatusBar, NSStatusItem, NSStatusWindowLevel, NSTextAlignment,
+    NSTextField, NSTitlePosition, NSVariableStatusItemLength, NSView, NSVisualEffectBlendingMode,
+    NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView, NSWindowCollectionBehavior,
+    NSWindowStyleMask, NSWorkspace,
 };
 use objc2_foundation::{
     NSArray, NSData, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString,
@@ -25,7 +30,7 @@ use spool_core::{Command, Point, Rect};
 
 use super::{Inbox, Raw};
 use crate::icon;
-use crate::minimap::{MapMode, Minimap, PANEL, Rgb, VIEW_FRAME};
+use crate::minimap::{Align, BACKDROP, MapMode, Minimap, Rgb, Rgba, TITLE_ALPHA, Tone, ViewMark};
 use crate::ui::{Anchor, FocusBorder, MenuEntry, Overlay, Tray};
 
 define_class!(
@@ -335,78 +340,211 @@ fn ns_rect(r: Rect) -> NSRect {
     NSRect::new(NSPoint::new(r.x, r.y), NSSize::new(r.width, r.height))
 }
 
-/// The overview panel: a map of the strip, clickable when pinned.
+/// `rgba` as an AppKit colour.
+fn rgba(c: Rgba) -> Retained<NSColor> {
+    color(c.rgb, c.alpha)
+}
+
+/// One line of text, cut short with an ellipsis when it doesn't fit, centred
+/// vertically in `rect`.
+fn text_line(
+    mtm: MainThreadMarker,
+    text: &str,
+    font: &NSFont,
+    tint: Rgba,
+    align: Align,
+    rect: Rect,
+) -> Retained<NSView> {
+    let field = NSTextField::labelWithString(&NSString::from_str(text), mtm);
+    field.setFont(Some(font));
+    field.setTextColor(Some(&rgba(tint)));
+    field.setAlignment(match align {
+        Align::Left => NSTextAlignment::Left,
+        Align::Center => NSTextAlignment::Center,
+        Align::Right => NSTextAlignment::Right,
+    });
+    field.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
+    field.setMaximumNumberOfLines(1);
+    let height = field.fittingSize().height.min(rect.height.max(1.0));
+    field.setFrame(ns_rect(Rect::new(
+        rect.x,
+        rect.y + (rect.height - height) / 2.0,
+        rect.width,
+        height,
+    )));
+    Retained::into_super(Retained::into_super(field))
+}
+
+/// The overview: a map of the strip, clickable when pinned, or the pill that
+/// flashes up after moving around.
 pub struct MapPanel {
     mtm: MainThreadMarker,
     panel: Retained<NSPanel>,
     view: Retained<MapView>,
+    /// Each app's icon, looked up once; `None` for an id with no app bundle.
+    icons: RefCell<HashMap<String, Option<Retained<NSImage>>>>,
 }
 
 impl MapPanel {
     pub fn new(mtm: MainThreadMarker, inbox: Rc<Inbox>) -> MapPanel {
         let panel = floating_panel(mtm);
+        // Dark whatever the system's setting, so the blur matches the tiles.
+        // SAFETY: an immortal framework constant.
+        let dark = NSAppearance::appearanceNamed(unsafe { NSAppearanceNameDarkAqua });
+        panel.setAppearance(dark.as_deref());
         let view = MapView::new(mtm, inbox);
         panel.setContentView(Some(&view));
-        MapPanel { mtm, panel, view }
+        MapPanel {
+            mtm,
+            panel,
+            view,
+            icons: RefCell::new(HashMap::new()),
+        }
+    }
+
+    /// The icon of the app with bundle id `app_id`, as Finder shows it.
+    fn icon(&self, app_id: &str) -> Option<Retained<NSImage>> {
+        if app_id.is_empty() {
+            return None;
+        }
+        self.icons
+            .borrow_mut()
+            .entry(app_id.to_owned())
+            .or_insert_with(|| {
+                let workspace = NSWorkspace::sharedWorkspace();
+                let url =
+                    workspace.URLForApplicationWithBundleIdentifier(&NSString::from_str(app_id))?;
+                let path = url.path()?;
+                Some(workspace.iconForFile(&path))
+            })
+            .clone()
     }
 
     pub fn show(&self, map: &Minimap) {
         let mtm = self.mtm;
+        let k = map.scale;
         let size = Rect::new(0.0, 0.0, map.frame.width, map.frame.height);
-        let mut views: Vec<Retained<NSView>> = vec![Retained::into_super(plate(
-            mtm,
-            size,
-            color(PANEL, 0.96),
-            12.0,
-        ))];
-        // SAFETY: an immortal framework constant.
-        let weight = unsafe { NSFontWeightMedium };
-        let font = NSFont::systemFontOfSize_weight(11.0, weight);
-        let title_font = NSFont::systemFontOfSize(10.0);
-        for tile in &map.tiles {
-            views.push(Retained::into_super(plate(
-                mtm,
-                tile.rect,
-                color(tile.look.fill(), 1.0),
-                4.0,
-            )));
-            if tile.label.is_empty() {
-                continue;
-            }
-            // The app's name, and under it the window's title when there is one.
-            let line = |text: &str, font: &NSFont, alpha: f64| {
-                let field = NSTextField::labelWithString(&NSString::from_str(text), mtm);
-                field.setFont(Some(font));
-                field.setTextColor(Some(&color(tile.look.text(), alpha)));
-                field.setAlignment(NSTextAlignment::Center);
-                field.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
-                field.setMaximumNumberOfLines(1);
-                field
-            };
-            let mut lines = vec![line(&tile.label, &font, 1.0)];
-            if !tile.title.is_empty() {
-                lines.push(line(&tile.title, &title_font, 0.75));
-            }
-            let heights: Vec<f64> = lines.iter().map(|l| l.fittingSize().height).collect();
-            let total: f64 = heights.iter().sum::<f64>().min(tile.rect.height);
-            let inset = 3.0_f64.min(tile.rect.width / 4.0);
-            let mut y = tile.rect.y + (tile.rect.height - total) / 2.0;
-            for (field, height) in lines.into_iter().zip(heights) {
-                let height = height.min(tile.rect.max_y() - y).max(0.0);
-                field.setFrame(ns_rect(Rect::new(
-                    tile.rect.x + inset,
-                    y,
-                    tile.rect.width - 2.0 * inset,
-                    height,
-                )));
-                y += height;
-                views.push(Retained::into_super(Retained::into_super(field)));
+        let mut views: Vec<Retained<NSView>> = Vec::new();
+
+        // The backdrop: what's behind, blurred, then darkened a little.
+        let blur = NSVisualEffectView::new(mtm);
+        blur.setFrame(ns_rect(size));
+        blur.setMaterial(NSVisualEffectMaterial::HUDWindow);
+        blur.setBlendingMode(NSVisualEffectBlendingMode::BehindWindow);
+        blur.setState(NSVisualEffectState::Active);
+        blur.setWantsLayer(true);
+        if let Some(layer) = blur.layer() {
+            // SAFETY: CALayer's own property setters, with plain values; the
+            // layer belongs to the view, which we keep below.
+            unsafe {
+                let _: () = msg_send![&*layer, setCornerRadius: map.radius];
+                let _: () = msg_send![&*layer, setMasksToBounds: true];
             }
         }
-        let frame = plate(mtm, map.view, NSColor::clearColor(), 6.0);
-        frame.setBorderWidth(2.0);
-        frame.setBorderColor(&color(VIEW_FRAME, 0.9));
-        views.push(Retained::into_super(frame));
+        views.push(Retained::into_super(blur));
+        views.push(Retained::into_super(plate(
+            mtm,
+            size,
+            rgba(Rgba::new(BACKDROP, 0.35)),
+            map.radius,
+        )));
+
+        let mark = || {
+            let mark = plate(
+                mtm,
+                map.view,
+                rgba(map.view_mark.fill()),
+                map.view_mark.radius() * k,
+            );
+            if let Some(edge) = map.view_mark.edge() {
+                mark.setBorderWidth(1.0);
+                mark.setBorderColor(&rgba(edge));
+            }
+            Retained::into_super(mark)
+        };
+        if map.view_mark == ViewMark::Lens {
+            views.push(mark());
+        }
+
+        // SAFETY: immortal framework constants.
+        let (medium, semibold) = unsafe { (NSFontWeightMedium, NSFontWeightSemibold) };
+        let name_font = NSFont::systemFontOfSize_weight(12.0 * k, medium);
+        let title_font = NSFont::systemFontOfSize(11.0 * k);
+        let letter_font = NSFont::systemFontOfSize_weight(11.0 * k, semibold);
+        for tile in &map.tiles {
+            let fill = plate(mtm, tile.rect, rgba(tile.look.fill()), tile.radius);
+            if let Some(ring) = tile.look.ring() {
+                fill.setBorderWidth(2.0 * k);
+                fill.setBorderColor(&color(ring, 1.0));
+            }
+            views.push(Retained::into_super(fill));
+            let text = tile.look.text();
+            if let Some(at) = tile.icon {
+                match self.icon(&tile.app_id) {
+                    Some(image) => {
+                        let icon = NSImageView::imageViewWithImage(&image, mtm);
+                        icon.setImageScaling(NSImageScaling::ScaleProportionallyUpOrDown);
+                        icon.setFrame(ns_rect(at));
+                        icon.setAlphaValue(text.alpha);
+                        views.push(Retained::into_super(Retained::into_super(icon)));
+                    }
+                    // No bundle to take an icon from: the app's first letter.
+                    None => {
+                        views.push(Retained::into_super(plate(
+                            mtm,
+                            at,
+                            rgba(tile.look.chip()),
+                            5.0 * k,
+                        )));
+                        views.push(text_line(
+                            mtm,
+                            &tile.letter,
+                            &letter_font,
+                            text,
+                            Align::Center,
+                            at,
+                        ));
+                    }
+                }
+            }
+            if !tile.label.is_empty() {
+                views.push(text_line(
+                    mtm,
+                    &tile.label,
+                    &name_font,
+                    text,
+                    Align::Left,
+                    tile.name_rect,
+                ));
+            }
+            if let Some(at) = tile.title_rect.filter(|_| !tile.title.is_empty()) {
+                let faint = Rgba::new(text.rgb, text.alpha * TITLE_ALPHA);
+                views.push(text_line(
+                    mtm,
+                    &tile.title,
+                    &title_font,
+                    faint,
+                    Align::Left,
+                    at,
+                ));
+            }
+        }
+        if map.view_mark == ViewMark::Bar {
+            views.push(mark());
+        }
+
+        for note in &map.notes {
+            let (font, tint) = match note.tone {
+                Tone::Strong => (
+                    NSFont::systemFontOfSize_weight(12.0 * k, medium),
+                    Rgba::new(crate::minimap::TEXT, 1.0),
+                ),
+                Tone::Hint => (NSFont::systemFontOfSize(11.0 * k), crate::minimap::HINT),
+            };
+            views.push(text_line(
+                mtm, &note.text, &font, tint, note.align, note.rect,
+            ));
+        }
         self.view.setSubviews(&NSArray::from_retained_slice(&views));
 
         self.panel
@@ -418,6 +556,8 @@ impl MapPanel {
             NSRect::new(NSPoint::new(f.x, y), NSSize::new(f.width, f.height)),
             true,
         );
+        // The shadow follows the rounded backdrop, not the square window.
+        self.panel.invalidateShadow();
         self.panel.orderFrontRegardless();
     }
 

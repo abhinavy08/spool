@@ -161,6 +161,10 @@ pub struct Overview {
     pub columns: Vec<OverviewColumn>,
     /// The part of the strip that is on screen.
     pub view: Span,
+    /// Which of the display's workspaces this strip is, from 0 at the top.
+    pub workspace: usize,
+    /// How many workspaces the display has.
+    pub workspaces: usize,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -173,6 +177,8 @@ pub struct OverviewColumn {
 #[derive(Clone, Debug, PartialEq)]
 pub struct OverviewWindow {
     pub id: WindowId,
+    /// The app's id (bundle id, executable name, WM_CLASS), for its icon.
+    pub app_id: String,
     /// The app's name as people know it.
     pub app_name: String,
     /// The strip's focused window.
@@ -562,14 +568,14 @@ impl Engine {
                 windows: column
                     .windows()
                     .iter()
-                    .map(|&id| OverviewWindow {
-                        id,
-                        app_name: self
-                            .windows
-                            .get(&id)
-                            .map(|m| m.app_label.clone())
-                            .unwrap_or_default(),
-                        focused: Some(id) == focused,
+                    .map(|&id| {
+                        let managed = self.windows.get(&id);
+                        OverviewWindow {
+                            id,
+                            app_id: managed.map(|m| m.app_name.clone()).unwrap_or_default(),
+                            app_name: managed.map(|m| m.app_label.clone()).unwrap_or_default(),
+                            focused: Some(id) == focused,
+                        }
                     })
                     .collect(),
             })
@@ -581,6 +587,11 @@ impl Engine {
                 x: strip.viewport_x,
                 width: vw,
             },
+            workspace: self.hidden.get(&d).map_or(0, |h| h.above.len()),
+            workspaces: self
+                .hidden
+                .get(&d)
+                .map_or(1, |h| h.above.len() + h.below.len() + 1),
         })
     }
 

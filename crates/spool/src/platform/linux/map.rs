@@ -17,7 +17,7 @@ use x11rb::rust_connection::RustConnection;
 use super::chrome::{Glyphs, encode, open_font};
 use super::px;
 use crate::minimap::{
-    FOCUSED, MapMode, Minimap, OFF_SCREEN, ON_SCREEN, PANEL, Rgb, TEXT, VIEW_FRAME,
+    Align, BACKDROP, HINT, MapMode, Minimap, Rgb, Rgba, TEXT, TITLE_ALPHA, Tone, ViewMark, palette,
 };
 
 /// What it shows, kept to redraw on Expose and to find the window under a click.
@@ -46,7 +46,7 @@ impl MapWindow {
     pub fn create(conn: &RustConnection, root: Window) -> Option<MapWindow> {
         let screen = conn.setup().roots.first()?;
         let colormap = screen.default_colormap;
-        let pixels: HashMap<Rgb, u32> = [PANEL, OFF_SCREEN, ON_SCREEN, FOCUSED, TEXT, VIEW_FRAME]
+        let pixels: HashMap<Rgb, u32> = palette()
             .into_iter()
             .map(|rgb @ Rgb(r, g, b)| {
                 let pixel = conn
@@ -67,7 +67,7 @@ impl MapWindow {
         let window = conn.generate_id().ok()?;
         let aux = CreateWindowAux::new()
             .override_redirect(1)
-            .background_pixel(pixels.get(&PANEL).copied().unwrap_or(screen.black_pixel))
+            .background_pixel(pixels.get(&BACKDROP).copied().unwrap_or(screen.black_pixel))
             .event_mask(EventMask::EXPOSURE | EventMask::BUTTON_PRESS);
         conn.create_window(
             0,
@@ -154,48 +154,101 @@ impl MapWindow {
         self.pixels.get(&rgb).copied().unwrap_or(0)
     }
 
-    /// Paints the map; also the answer to every Expose.
+    fn fill(&self, conn: &RustConnection, r: spool_core::Rect, color: Rgb) {
+        _ = conn.change_gc(self.gc, &ChangeGCAux::new().foreground(self.pixel(color)));
+        _ = conn.poly_fill_rectangle(self.window, self.gc, &[rectangle(r)]);
+    }
+
+    fn outline(&self, conn: &RustConnection, r: spool_core::Rect, color: Rgb, width: u32) {
+        let aux = ChangeGCAux::new()
+            .foreground(self.pixel(color))
+            .line_width(width.max(1));
+        _ = conn.change_gc(self.gc, &aux);
+        _ = conn.poly_rectangle(self.window, self.gc, &[rectangle(r)]);
+    }
+
+    /// One line of text in `area` over `under`, centred vertically and cut to fit.
+    fn line(
+        &self,
+        conn: &RustConnection,
+        text: &str,
+        area: spool_core::Rect,
+        color: Rgb,
+        under: Rgb,
+        align: Align,
+    ) {
+        let r = rectangle(area);
+        let room = usize::try_from(i32::from(r.width) / i32::from(self.advance)).unwrap_or(0);
+        let text = fit(text, room, self.glyphs);
+        if text.is_empty() {
+            return;
+        }
+        let chars = encode(&text, self.glyphs);
+        let width = i16::try_from(chars.len())
+            .unwrap_or(0)
+            .saturating_mul(self.advance);
+        let spare = i16::try_from(r.width).unwrap_or(0) - width;
+        let x = match align {
+            Align::Left => r.x,
+            Align::Center => r.x + spare / 2,
+            Align::Right => r.x + spare,
+        };
+        let y = r.y + (i16::try_from(r.height).unwrap_or(0) - self.line_height) / 2 + self.ascent;
+        let colors = ChangeGCAux::new()
+            .foreground(self.pixel(color))
+            .background(self.pixel(under));
+        _ = conn.change_gc(self.gc, &colors);
+        _ = conn.image_text16(self.window, self.gc, x, y, &chars);
+    }
+
+    /// Paints the map; also the answer to every Expose. Core X has no rounded
+    /// corners or alpha, so this is the same picture with square corners and
+    /// the colours already blended.
     pub fn draw(&self, conn: &RustConnection) {
         let Some(map) = &self.map else { return };
         _ = conn.clear_area(false, self.window, 0, 0, 0, 0);
+        let k = map.scale;
+        let mark = || {
+            self.fill(conn, map.view, map.view_mark.fill().over(BACKDROP));
+            if let Some(edge) = map.view_mark.edge() {
+                self.outline(conn, map.view, edge.over(BACKDROP), 1);
+            }
+        };
+        if map.view_mark == ViewMark::Lens {
+            mark();
+        }
         for tile in &map.tiles {
-            let r = rectangle(tile.rect);
-            let fill = self.pixel(tile.look.fill());
-            _ = conn.change_gc(self.gc, &ChangeGCAux::new().foreground(fill));
-            _ = conn.poly_fill_rectangle(self.window, self.gc, &[r]);
-            let room =
-                usize::try_from((i32::from(r.width) - 6) / i32::from(self.advance)).unwrap_or(0);
-            // The app's name, and under it the window's title when there is one.
-            let lines: Vec<String> = [&tile.label, &tile.title]
-                .into_iter()
-                .filter(|text| !text.is_empty())
-                .map(|text| fit(text, room, self.glyphs))
-                .filter(|text| !text.is_empty())
-                .collect();
-            let colors = ChangeGCAux::new()
-                .foreground(self.pixel(tile.look.text()))
-                .background(fill);
-            _ = conn.change_gc(self.gc, &colors);
-            let block = i16::try_from(lines.len())
-                .unwrap_or(1)
-                .saturating_mul(self.line_height);
-            let top = r.y + (i16::try_from(r.height).unwrap_or(0) - block) / 2;
-            for (row, text) in (0i16..).zip(&lines) {
-                let chars = encode(text, self.glyphs);
-                let width = i16::try_from(chars.len())
-                    .unwrap_or(0)
-                    .saturating_mul(self.advance);
-                let x = r.x + (i16::try_from(r.width).unwrap_or(0) - width) / 2;
-                let y = top + row * self.line_height + self.ascent;
-                _ = conn.image_text16(self.window, self.gc, x, y, &chars);
+            let look = tile.look;
+            self.fill(conn, tile.rect, look.flat_fill());
+            if let Some(ring) = look.ring() {
+                let width = u32::try_from(super::px(2.0 * k)).unwrap_or(2);
+                self.outline(conn, tile.rect, ring, width);
+            }
+            // No icons from core X: the app's first letter on a chip instead.
+            if let Some(at) = tile.icon {
+                self.fill(conn, at, look.flat_chip());
+                let (text, chip) = (look.flat_text(), look.flat_chip());
+                self.line(conn, &tile.letter, at, text, chip, Align::Center);
+            }
+            if !tile.label.is_empty() {
+                let (text, fill) = (look.flat_text(), look.flat_fill());
+                self.line(conn, &tile.label, tile.name_rect, text, fill, Align::Left);
+            }
+            if let Some(at) = tile.title_rect.filter(|_| !tile.title.is_empty()) {
+                let faint = Rgba::new(TEXT, look.text().alpha * TITLE_ALPHA).over(look.flat_fill());
+                self.line(conn, &tile.title, at, faint, look.flat_fill(), Align::Left);
             }
         }
-        let frame = rectangle(map.view);
-        _ = conn.change_gc(
-            self.gc,
-            &ChangeGCAux::new().foreground(self.pixel(VIEW_FRAME)),
-        );
-        _ = conn.poly_rectangle(self.window, self.gc, &[frame]);
+        if map.view_mark == ViewMark::Bar {
+            mark();
+        }
+        for note in &map.notes {
+            let color = match note.tone {
+                Tone::Strong => TEXT,
+                Tone::Hint => HINT.over(BACKDROP),
+            };
+            self.line(conn, &note.text, note.rect, color, BACKDROP, note.align);
+        }
         _ = conn.flush();
     }
 }

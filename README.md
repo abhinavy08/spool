@@ -121,25 +121,45 @@ After that:
   Reload config and Restore-and-quit. Problems (a shortcut another app holds,
   a config error) are listed there too, marked ⚠.
 - **The overview** (`ctrl+alt+o`) is a map of the whole strip at the bottom of
-  the screen, drawn to scale: one tile per window (stacked windows share their
-  column), the focused one in amber, and a white frame around what's on screen.
-  Each tile shows the app's name and, under it, the window's title: a
-  browser's current tab, a terminal's folder, an editor's file.
-  Click a tile to jump to that window. It stays up while you move around and
-  closes after a few seconds of nothing happening, when you press
-  `ctrl+alt+o` again, or on **Esc**.
+  the screen, drawn to scale on a dark, see-through panel: one tile per window
+  (stacked windows share their column) with the app's icon, its name and, under
+  it, the window's title: a browser's current tab, a terminal's folder, an
+  editor's file. The focused window has an amber ring, what's on screen sits
+  in a lit area, and off-screen windows are dimmed. The footer says which
+  workspace you're on. Click a tile to jump to that window. It stays up while
+  you move around and closes after a few seconds of nothing happening, when
+  you press `ctrl+alt+o` again, or on **Esc**.
 
   ```
-  ┌──────────────────────────────────────────────────┐
-  │ ┌─────┐ ╔═══════════════════╗ ┌─────┐ ┌─────┐    │
-  │ │Slack│ ║ ▓Terminal▓ Safari ║ │Code │ │Mail │    │
-  │ │     │ ║ ▓        ▓ Notes  ║ │     │ │     │    │
-  │ └─────┘ ╚═══════════════════╝ └─────┘ └─────┘    │
-  └──────────────────────────────────────────────────┘
+  ╭──────────────────────────────────────────────────────────────╮
+  │                                                              │
+  │ ┌─────────┐ ┏━━━━━━━━━━┓ ┌─────────┐ ┌─────────┐ ┌─────────┐ │
+  │ │ Slack   │ ┃ Terminal ┃ │ Safari  │ │ Code    │ │ Mail    │ │
+  │ │ general │ ┃ ~/codes  ┃ ├─────────┤ │ main.rs │ │ Inbox   │ │
+  │ │         │ ┃          ┃ │ Notes   │ │         │ │         │ │
+  │ │         │ ┃          ┃ │         │ │         │ │         │ │
+  │ └─────────┘ ┗━━━━━━━━━━┛ └─────────┘ └─────────┘ └─────────┘ │
+  │            ╰────────────────────────╯                        │
+  │ Workspace 1 of 2         click a window to go · esc to close │
+  ╰──────────────────────────────────────────────────────────────╯
   ```
 
-  It also flashes up for a moment when you move between columns, without
-  taking clicks. Turn that off with `show-position = false`.
+- **After moving between columns** a small pill flashes up at the top of the
+  screen for a moment: one icon per window, sized by its column, a bar under
+  what's on screen, and the focused window's name and title below. It never
+  takes clicks. Turn it off with `show-position = false`.
+
+  ```
+  ╭────────────────────────────╮
+  │  [S] [>_] [◎][N] [C] [M]   │
+  │       ▔▔▔▔▔▔▔▔▔▔▔▔         │
+  │  Terminal — ~/codes/spool  │
+  ╰────────────────────────────╯
+  ```
+
+  On macOS the panels blur what's behind them and show each app's real icon.
+  Windows and Linux draw the same layout with solid colours and the app's
+  first letter in place of the icon.
 - **Problems are shown, not just logged**: a config error, a taken shortcut or
   a refused scroll gesture appears in a panel on screen and in the menu.
 - **Pause** (`ctrl+alt+shift+p`) puts every window back where it was and stops
@@ -355,7 +375,7 @@ defaults and shows what's wrong.
 | `new-window` | `"after-focused"` | where new windows open: `"after-focused"` or `"end"` of the row |
 | `animation-ms` | `0` | slide windows into place over this many ms (`200` reads as a slide); `0` moves them at once |
 | `tile-existing` | `true` | tile windows already open at start; `false` tiles only new ones |
-| `show-position` | `true` | flash the overview after moving between columns |
+| `show-position` | `true` | flash the position pill after moving between columns |
 | `focus-border` | `true` | draw a border around the active window |
 | `focus-border-color` | `"#f5b43c"` | its colour |
 | `restore-session` | `true` | put windows back in their columns and workspaces when Spool starts again |
@@ -630,7 +650,7 @@ those tiled.
 - `animation-ms = 0`: windows jump into place instead of sliding. Each
   animation frame moves every sliding window, which is the one thing that
   costs real work.
-- `show-position = false`: no map flashing up after each move.
+- `show-position = false`: no pill flashing up after each move.
 - Everything else costs nothing while you aren't using it: Spool doesn't
   poll, and sleeps until the OS reports a change.
 
@@ -647,9 +667,11 @@ those tiled.
     notification-area icon and a layered click-through overlay window.
   - Linux: X11 through x11rb, using EWMH requests; a StatusNotifierItem tray
     (ksni) and an override-redirect overlay window.
-- The overview is laid out once, in `crates/spool/src/minimap.rs`, as plain
-  rectangles and labels; each backend only paints them (AppKit views, GDI,
-  core X requests), so all three show the same map.
+- The overview and the pill are laid out once, in
+  `crates/spool/src/minimap.rs`, as rectangles, icon slots and lines of text;
+  each backend only paints them (AppKit views with a blur and cached app icons,
+  GDI, core X requests), so all three show the same layout. Nothing is drawn
+  while neither is on screen.
 - The icon is drawn in code (`crates/spool/src/icon.rs`), so one design gives
   the menu bar glyph, the tray icons, the `.exe` icon (via `build.rs`) and the
   macOS `.icns`, with no image files or image libraries.
