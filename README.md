@@ -503,25 +503,91 @@ ignored-apps = ["com.apple.calculator"]
 Not customisable yet: other Spaces / virtual desktops, and the look of the
 overlay panels.
 
-## Other window tools
+## Settings to change for Spool
 
-Anything else that moves windows will fight Spool. `spool doctor` finds most
-of these for you. Turn them off:
+Spool moves every window itself, so anything else that moves, snaps or
+hides windows will fight it. Run `spool doctor` first: it checks most of the
+items below on your system and says exactly what to change.
 
-- **macOS** (System Settings → Desktop & Dock): "Drag windows to screen edges
-  to tile", "Hold ⌥ key while dragging windows to tile", and Stage Manager.
-  Leave "Displays have separate Spaces" on.
-- **Window snappers** (Rectangle, Magnet, Vorssaint's *Window layout*, ...):
-  turn off snapping and their shortcuts. Many of them use `ctrl+option+arrows`,
-  which Spool uses too.
-- **Focus follows mouse / auto-raise** (e.g. Vorssaint's): Spool scrolls to
-  whichever window is focused, so the row would jump as the pointer crosses
-  the screen edges.
-- **"Maximize with the green button"** tools: harmless, but `ctrl+alt+f`
-  does the same and can be toggled back.
+### macOS
 
-App switchers, Dock previews and Dock click actions work with Spool: it
-follows focus and scrolls the chosen window into view.
+**System Settings → Desktop & Dock → Windows:** turn these off:
+- Drag windows to screen edges to tile
+- Drag windows to menu bar to fill screen
+- Hold ⌥ key while dragging windows to tile
+- Tiled windows have margins (doesn't matter once the three above are off)
+
+**System Settings → Desktop & Dock:** turn **Stage Manager** off; it hides
+and moves windows.
+
+**System Settings → Desktop & Dock → Mission Control:**
+- *Displays have separate Spaces*: leave **on**. Spool gives each display
+  its own strip.
+- *Automatically rearrange Spaces based on most recent use*: turn **off**,
+  so the Space Spool manages stays put.
+
+**Privacy & Security → Accessibility:** switch **Spool** on (it asks on the
+first run).
+
+### Windows 10 / 11
+
+**Settings → System → Multitasking:**
+- **Snap windows**: off. If you'd rather keep it, at least turn off
+  "Show snap layouts when I hover over a window's maximize button" and
+  "...when I drag a window to the top of my screen".
+- **Title bar window shake**: off; it minimises every other window.
+
+**Graphics drivers:** some Intel graphics control panels rotate the screen
+on `ctrl+alt+arrow`, the same keys Spool uses to move between windows.
+Turn off the driver's hotkeys in its control panel if the screen flips.
+
+**Keyboard layout:** on many non-US layouts `ctrl+alt` is AltGr (used to
+type `@`, `€`, ...). If typing those starts moving windows, rebind Spool's
+keys to `win+...` in the config. `spool doctor` warns about this.
+
+**Admin windows:** Windows doesn't let a normal program move windows of
+programs run as administrator. Run Spool as administrator too if you need
+those tiled.
+
+### Linux (X11)
+
+- **Log in to an X11 session**, not Wayland: pick it on the login screen.
+- **Use a stacking window manager** (Xfwm, Openbox, KWin, Mutter on X11).
+  Don't run Spool alongside a tiling one (i3, bspwm, awesome, xmonad, ...).
+- **Turn off your desktop's edge tiling** (dragging to an edge resizes the
+  window):
+  - KDE: System Settings → Window Management → Window Behavior →
+    Screen Edges: turn off *Maximize: windows dragged to top edge* and
+    *Tile: windows dragged to left or right edge*.
+  - GNOME on X11: `gsettings set org.gnome.mutter edge-tiling false`.
+  - Xfce: Settings → Window Manager Tweaks → Accessibility: turn off
+    *Automatically tile windows when moving toward the screen edge*.
+- **Free up `ctrl+alt+arrows`:** GNOME, Xfce, Cinnamon and MATE switch
+  workspaces with them by default. Remove those shortcuts in your desktop's
+  keyboard settings, or rebind Spool's arrows. Spool shows a notice for any
+  shortcut it couldn't claim.
+- **Tray icon on GNOME:** install the *AppIndicator and KStatusNotifierItem
+  Support* extension, or Spool's menu won't show.
+
+### Other tools, on every OS
+
+- **Window snappers and tilers** (Rectangle, Magnet, Vorssaint's *Window
+  layout*, PowerToys FancyZones, AquaSnap, DisplayFusion, komorebi, GlazeWM,
+  ...): quit them, or turn off their snapping and shortcuts. Many use
+  `ctrl+option/alt+arrows`, as Spool does.
+- **Focus follows mouse / auto-raise**: turn off. Spool scrolls to whichever
+  window has focus, so the row would jump as the pointer crosses windows.
+- **App switchers, Dock/taskbar previews and clicks** are fine: Spool follows
+  focus and scrolls the chosen window into view.
+
+### On a slow or older machine
+
+- `animation-ms = 0`: windows jump into place instead of sliding. Each
+  animation frame moves every sliding window, which is the one thing that
+  costs real work.
+- `show-position = false`: no map flashing up after each move.
+- Everything else costs nothing while you aren't using it: Spool doesn't
+  poll, and sleeps until the OS reports a change.
 
 ## Design
 
