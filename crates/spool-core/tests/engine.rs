@@ -937,3 +937,44 @@ fn pinned_floats_stay_on_top_until_tiled_or_spool_lets_go() {
     w.engine.restore(&mut w.os);
     assert_eq!(w.os.pins.last(), Some(&(3, Pin::Off)), "quitting unpins");
 }
+
+#[test]
+fn a_floating_app_opens_at_its_size_once() {
+    let config = "[apps.app4]\nfloat = true\nwidth = 0.5\nheight = 0.5\n\
+                  [apps.app2]\nheight = 0.5\n";
+    let mut w = World::three_windows_with(config);
+    let open = Rect::new(100.0, 50.0, 300.0, 200.0);
+    w.os.windows.insert(8, (4, open));
+    w.send(Event::WindowsChanged(Scope::App(AppId(4))));
+    assert_eq!(w.order(), [1, 2, 3], "not tiled");
+    assert_eq!(
+        w.os.frame(8),
+        Rect::new(250.0, 200.0, 500.0, 400.0),
+        "a quarter, centred"
+    );
+
+    let moved = Rect::new(0.0, 0.0, 600.0, 300.0);
+    w.os.windows.insert(8, (4, moved));
+    w.send(Event::WindowsChanged(Scope::App(AppId(4))));
+    assert_eq!(w.os.frame(8), moved, "then it's the user's to move");
+
+    w.float(2);
+    assert_eq!(
+        w.os.frame(2).height,
+        400.0,
+        "floating by hand takes the height too"
+    );
+}
+
+#[test]
+fn floating_app_windows_open_before_spool_keep_their_size() {
+    let mut os = Fake::new();
+    let open = Rect::new(100.0, 50.0, 300.0, 200.0);
+    os.windows.insert(8, (4, open));
+    let config = Config::parse("[apps.app4]\nfloat = true\nwidth = 0.5\nheight = 0.5")
+        .unwrap_or_else(|e| unreachable!("test config: {e}"));
+    let mut engine = Engine::new(config);
+    engine.handle(&mut os, Event::Started, Instant::now());
+    engine.handle(&mut os, Event::WindowsChanged(Scope::All), Instant::now());
+    assert_eq!(os.frame(8), open);
+}

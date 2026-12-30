@@ -331,6 +331,9 @@ pub struct Engine {
     floated: Vec<WindowId>,
     /// Windows the backend was told to keep on top.
     pinned: HashSet<WindowId>,
+    /// Windows of floating apps already seen, so each is sized only when it
+    /// first appears.
+    placed: HashSet<WindowId>,
     active_display: Option<DisplayId>,
     pending_focus: Option<(WindowId, Instant)>,
     verify: HashSet<WindowId>,
@@ -361,6 +364,7 @@ impl Engine {
             tile_anyway: HashSet::new(),
             floated: Vec::new(),
             pinned: HashSet::new(),
+            placed: HashSet::new(),
             active_display: None,
             pending_focus: None,
             verify: HashSet::new(),
@@ -721,6 +725,7 @@ impl Engine {
         self.windows.clear();
         self.floating.clear();
         self.floated.clear();
+        self.placed.clear();
         self.tile_anyway.clear();
         self.verify.clear();
         self.remembered.clear();
@@ -1025,21 +1030,49 @@ impl Engine {
             .display_of(id)
             .and_then(|d| self.display(d))
             .map(|d| d.area);
+        let app = self.windows.get(&id).map(|m| m.app_name.clone());
         self.remove(id);
         self.floating.insert(id);
-        if let (Some(area), Some(frame)) = (area, p.frame(id)) {
-            let (w, h) = (
-                frame.width.min(area.width * 0.8),
-                frame.height.min(area.height * 0.8),
-            );
-            let c = area.center();
-            let frame = Rect::new(c.x - w / 2.0, c.y - h / 2.0, w, h).rounded();
+        if let (Some(area), Some(frame), Some(app)) = (area, p.frame(id), app) {
             p.set_frames(&[WindowMove {
                 window: id,
-                frame,
+                frame: self.floating_frame(&app, frame, area),
                 resize: Resize::Apply,
             }]);
         }
+    }
+
+    /// A new window of a floating app with a `width` or `height` rule opens
+    /// at that size, centred on its display.
+    fn place_new_floating<P: Platform>(&self, p: &mut P, info: &WindowInfo) {
+        let sized = self
+            .config
+            .rule_for(&info.app_name)
+            .is_some_and(|r| r.width.is_some() || r.height.is_some());
+        let Some(area) = self.display(self.display_for(&info.frame)).map(|d| d.area) else {
+            return;
+        };
+        if sized {
+            p.set_frames(&[WindowMove {
+                window: info.id,
+                frame: self.floating_frame(&info.app_name, info.frame, area),
+                resize: Resize::Apply,
+            }]);
+        }
+    }
+
+    /// Where a floating window goes: centred on `area`, at the app's `width`
+    /// and `height` shares where set, else its own size, at most 80% of it.
+    fn floating_frame(&self, app: &str, frame: Rect, area: Rect) -> Rect {
+        let rule = self.config.rule_for(app);
+        let w = rule
+            .and_then(|r| r.width)
+            .map_or(frame.width.min(area.width * 0.8), |s| s * area.width);
+        let h = rule
+            .and_then(|r| r.height)
+            .map_or(frame.height.min(area.height * 0.8), |s| s * area.height);
+        let c = area.center();
+        Rect::new(c.x - w / 2.0, c.y - h / 2.0, w, h).rounded()
     }
 
     /// The display after `from`, left to right (then top to bottom), wrapping
@@ -1275,6 +1308,9 @@ impl Engine {
         for info in p.windows(Scope::All) {
             if existing == Existing::Leave {
                 self.floating.insert(info.id);
+            } else if self.config.is_floating_app(&info.app_name) {
+                // Already open: left at the size the user gave it.
+                self.placed.insert(info.id);
             } else if !self.windows.contains_key(&info.id)
                 && !self.config.is_floating_app(&info.app_name)
             {
@@ -1323,7 +1359,13 @@ impl Engine {
         infos.sort_by(|a, b| a.frame.x.total_cmp(&b.frame.x));
         for info in infos {
             let id = info.id;
-            if self.floating.contains(&id) || self.config.is_floating_app(&info.app_name) {
+            if self.floating.contains(&id) {
+                continue;
+            }
+            if self.config.is_floating_app(&info.app_name) {
+                if self.placed.insert(id) && info.kind == WindowKind::Normal {
+                    self.place_new_floating(p, &info);
+                }
                 continue;
             }
             let dialog = info.kind == WindowKind::Dialog && !self.tile_anyway.contains(&id);
@@ -1340,6 +1382,7 @@ impl Engine {
         if scope == Scope::All {
             self.floating.retain(|id| listed.contains(id));
             self.floated.retain(|id| listed.contains(id));
+            self.placed.retain(|id| listed.contains(id));
             self.tile_anyway.retain(|id| listed.contains(id));
         }
     }

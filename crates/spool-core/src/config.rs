@@ -57,6 +57,8 @@ pub struct LayoutColumn {
 pub struct AppRule {
     /// Width of the app's new windows, as a share of the screen.
     pub width: Option<f64>,
+    /// Height of the app's windows while they float, as a share of the screen.
+    pub height: Option<f64>,
     /// Never tile the app's windows.
     pub float: bool,
     /// Jumps to the app's windows (and opens the app where the OS allows).
@@ -167,6 +169,8 @@ pin-floats = false
 # [apps."com.apple.Terminal"]
 # width = 0.333333   # new windows of this app open at this width
 # float = true       # never tile it (the same as listing it in ignored-apps)
+# height = 0.5       # with float: new windows open floating at width x height,
+#                    # centred (also the size when you float one with ctrl+alt+t)
 # key = "ctrl+alt+g" # jump to its windows (again: the next one); on macOS, opens it if needed.
 #                    # With shift (ctrl+alt+shift+g): bring it beside the window you're in.
 
@@ -375,6 +379,7 @@ impl Config {
         apps.sort_by(|a, b| a.0.cmp(&b.0));
         for (app, rule) in apps {
             let width = rule.width.map(|w| share("apps.width", w)).transpose()?;
+            let height = rule.height.map(|h| share("apps.height", h)).transpose()?;
             let key: Option<KeyCombo> = rule.key.as_deref().map(str::parse).transpose()?;
             if let Some(combo) = key {
                 if let Some(&command) = c.bindings.get(&combo) {
@@ -396,6 +401,7 @@ impl Config {
                 app.to_lowercase(),
                 AppRule {
                     width,
+                    height,
                     float: rule.float.unwrap_or(false),
                     key,
                 },
@@ -538,6 +544,7 @@ struct RawLayoutColumn {
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 struct RawAppRule {
     width: Option<f64>,
+    height: Option<f64>,
     float: Option<bool>,
     key: Option<String>,
 }

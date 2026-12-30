@@ -395,7 +395,18 @@ width = 0.666667
 
 [apps."com.apple.calculator"]
 float = true       # never tiled, same as ignored-apps
+
+[apps."com.apple.finder"]
+float = true
+width = 0.5        # with float: new windows open floating at
+height = 0.5       # half by half the screen, centred
 ```
+
+`height` only applies while a window floats. With `float = true`, each new
+window of the app opens at `width` x `height` (either can be left out to keep
+the app's own), centred; after that it's yours to move and resize. Windows
+already open when Spool starts are left alone. Floating a window by hand with
+`ctrl+alt+t` uses the same size.
 
 Every shortcut can be rebound. Your bindings are added to the defaults, and
 `"none"` removes one:
