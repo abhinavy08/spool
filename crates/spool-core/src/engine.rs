@@ -167,6 +167,25 @@ pub struct Overview {
     pub workspaces: usize,
 }
 
+/// Every workspace of a display, for the workspaces overview.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Workspaces {
+    /// The display's usable area, in screen coordinates.
+    pub area: Rect,
+    /// Which row is the workspace on screen.
+    pub current: usize,
+    /// Top to bottom.
+    pub rows: Vec<WorkspaceRow>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct WorkspaceRow {
+    /// Left to right; spans are in strip coordinates. Empty for an empty workspace.
+    pub columns: Vec<OverviewColumn>,
+    /// The part of the strip that is on screen when this workspace is.
+    pub view: Span,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct OverviewColumn {
     pub span: Span,
@@ -556,13 +575,61 @@ impl Engine {
         let d = self.current_display()?;
         let area = self.display(d)?.area;
         let strip = self.strips.get(&d).filter(|s| !s.is_empty())?;
+        let vw = self.config.layout_settings().viewport_width(&area);
+        Some(Overview {
+            area,
+            columns: self.overview_columns(strip, &area),
+            view: Span {
+                x: strip.viewport_x,
+                width: vw,
+            },
+            workspace: self.hidden.get(&d).map_or(0, |h| h.above.len()),
+            workspaces: self
+                .hidden
+                .get(&d)
+                .map_or(1, |h| h.above.len() + h.below.len() + 1),
+        })
+    }
+
+    /// Every workspace of the display in use, top to bottom, for the
+    /// workspaces overview. The current one may be empty; the others never are.
+    pub fn workspaces(&self) -> Option<Workspaces> {
+        let d = self.current_display()?;
+        let area = self.display(d)?.area;
+        let vw = self.config.layout_settings().viewport_width(&area);
+        let empty = Strip::default();
+        let current = self.strips.get(&d).unwrap_or(&empty);
+        let (above, below) = self
+            .hidden
+            .get(&d)
+            .map_or((&[][..], &[][..]), |h| (&h.above[..], &h.below[..]));
+        let rows = above
+            .iter()
+            .chain(std::iter::once(current))
+            .chain(below)
+            .map(|strip| WorkspaceRow {
+                columns: self.overview_columns(strip, &area),
+                view: Span {
+                    x: strip.viewport_x,
+                    width: vw,
+                },
+            })
+            .collect();
+        Some(Workspaces {
+            area,
+            current: above.len(),
+            rows,
+        })
+    }
+
+    /// A strip's columns as the overviews show them, in strip coordinates.
+    fn overview_columns(&self, strip: &Strip, area: &Rect) -> Vec<OverviewColumn> {
         let s = self.config.layout_settings();
-        let vw = s.viewport_width(&area);
         let focused = strip.focused_window();
-        let columns = strip
+        strip
             .columns()
             .iter()
-            .zip(strip.spans(vw, s.gap))
+            .zip(strip.spans(s.viewport_width(area), s.gap))
             .map(|(column, span)| OverviewColumn {
                 span,
                 windows: column
@@ -579,20 +646,7 @@ impl Engine {
                     })
                     .collect(),
             })
-            .collect();
-        Some(Overview {
-            area,
-            columns,
-            view: Span {
-                x: strip.viewport_x,
-                width: vw,
-            },
-            workspace: self.hidden.get(&d).map_or(0, |h| h.above.len()),
-            workspaces: self
-                .hidden
-                .get(&d)
-                .map_or(1, |h| h.above.len() + h.below.len() + 1),
-        })
+            .collect()
     }
 
     /// The strip of a display, for inspection.
@@ -880,6 +934,7 @@ impl Engine {
             | Command::ApplyLayout
             | Command::ShowShortcuts
             | Command::ToggleOverview
+            | Command::ToggleWorkspaces
             | Command::Switcher
             | Command::OpenConfig
             | Command::OpenLog

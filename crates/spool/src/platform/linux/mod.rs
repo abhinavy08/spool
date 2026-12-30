@@ -26,6 +26,7 @@ use spool_core::{
 use x11rb::connection::Connection;
 use x11rb::protocol::Event as XEvent;
 use x11rb::protocol::randr::{self, ConnectionExt as _};
+use x11rb::protocol::xkb::{self, ConnectionExt as _};
 use x11rb::protocol::xproto::{
     AtomEnum, ButtonIndex, ChangeWindowAttributesAux, ClientMessageEvent, ConnectionExt as _,
     EventMask, GrabMode, KeyButMask, ModMask, Window,
@@ -35,7 +36,7 @@ use x11rb::rust_connection::RustConnection;
 use self::chrome::{OverlayWindow, Picks, TrayIcon};
 use super::PlatformError;
 use crate::app::{App, Backend, Flow, Input, ScrollUnavailable, Setup};
-use crate::minimap::Minimap;
+use crate::scene::{Scene, Slot};
 use crate::ui::{FocusBorder, Overlay, Tray};
 
 pub use self::doctor::doctor;
@@ -212,7 +213,8 @@ struct X11Backend {
     picks: Option<Picks>,
     tray: Option<TrayIcon>,
     overlay: Option<OverlayWindow>,
-    map: Option<map::MapWindow>,
+    /// Spool's panels, each made on first use.
+    scenes: HashMap<Slot, map::SceneWindow>,
     /// Made on first use.
     border: Option<border::BorderWindow>,
 }
@@ -246,7 +248,7 @@ impl X11Backend {
             picks: None,
             tray: None,
             overlay: None,
-            map: None,
+            scenes: HashMap::new(),
             border: None,
         })
     }
@@ -263,9 +265,61 @@ impl X11Backend {
         self.conn.flush().change_context(PlatformError::System)
     }
 
+    /// Asks for (or stops) XKB's notice of every modifier change: it comes
+    /// wherever the keyboard focus is, and only when the modifiers change.
+    fn select_modifier_changes(&self, on: bool) -> Result<(), &'static str> {
+        let missing = "the X server lacks the XKB extension";
+        let reply = self
+            .conn
+            .xkb_use_extension(1, 0)
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .ok_or(missing)?;
+        if !reply.supported {
+            return Err(missing);
+        }
+        let parts = if on {
+            xkb::StatePart::MODIFIER_STATE
+        } else {
+            xkb::StatePart::from(0u16)
+        };
+        let details = xkb::SelectEventsAux::new().state_notify(xkb::SelectEventsAuxStateNotify {
+            affect_state: xkb::StatePart::MODIFIER_STATE,
+            state_details: parts,
+        });
+        self.conn
+            .xkb_select_events(
+                xkb::ID::USE_CORE_KBD.into(),
+                xkb::EventType::from(0u16),
+                xkb::EventType::from(0u16),
+                xkb::MapPart::from(0u16),
+                xkb::MapPart::from(0u16),
+                &details,
+            )
+            .ok()
+            .and_then(|c| c.check().ok())
+            .ok_or("the X server refused to report modifier keys")?;
+        _ = self.conn.flush();
+        Ok(())
+    }
+
     fn translate(&mut self, event: XEvent, out: &mut Vec<Input>) {
         let a = &self.atoms;
         let event = match event {
+            XEvent::XkbStateNotify(e) => {
+                let mods = u16::from(e.mods);
+                let held = [
+                    (ModMask::SHIFT, Modifiers::SHIFT),
+                    (ModMask::CONTROL, Modifiers::CTRL),
+                    (ModMask::M1, Modifiers::ALT),
+                    (ModMask::M4, Modifiers::SUPER),
+                ]
+                .into_iter()
+                .filter(|(mask, _)| mods & u16::from(*mask) != 0)
+                .fold(Modifiers::empty(), |acc, (_, m)| acc | m);
+                out.push(Input::Modifiers(held));
+                return;
+            }
             XEvent::PropertyNotify(e) if e.window == self.root => match e.atom {
                 atom if atom == a._NET_CLIENT_LIST || atom == a._NET_CURRENT_DESKTOP => {
                     Event::WindowsChanged(Scope::All)
@@ -292,14 +346,18 @@ impl X11Backend {
                 if let Some(overlay) = self.overlay.as_ref().filter(|o| o.window() == e.window) {
                     overlay.draw(&self.conn);
                 }
-                if let Some(map) = self.map.as_ref().filter(|m| m.window() == e.window) {
-                    map.draw(&self.conn);
+                if let Some(panel) = self.scenes.values().find(|p| p.window() == e.window) {
+                    panel.draw(&self.conn);
                 }
                 return;
             }
-            XEvent::ButtonPress(e) if self.map.as_ref().is_some_and(|m| m.window() == e.event) => {
+            XEvent::ButtonPress(e) if self.scenes.values().any(|p| p.window() == e.event) => {
                 let at = Point::new(f64::from(e.event_x), f64::from(e.event_y));
-                let picked = self.map.as_ref().and_then(|m| m.shown()?.hit(at));
+                let picked = self
+                    .scenes
+                    .values()
+                    .find(|p| p.window() == e.event)
+                    .and_then(|p| p.shown()?.hit(at));
                 if let (1, Some(window)) = (e.detail, picked) {
                     out.push(Input::Pick(window));
                 }
@@ -712,6 +770,10 @@ impl Backend for X11Backend {
         refused
     }
 
+    fn watch_modifiers(&mut self, on: bool) -> Result<(), &'static str> {
+        self.select_modifier_changes(on)
+    }
+
     fn set_scroll_modifiers(
         &mut self,
         modifiers: Option<Modifiers>,
@@ -785,17 +847,20 @@ impl Backend for X11Backend {
             })
     }
 
-    fn show_map(&mut self, minimap: &Minimap) {
-        if self.map.is_none() {
-            self.map = map::MapWindow::create(&self.conn, self.root);
+    fn show_scene(&mut self, slot: Slot, scene: &Scene) {
+        if !self.scenes.contains_key(&slot) {
+            match map::SceneWindow::create(&self.conn, self.root) {
+                Some(window) => self.scenes.insert(slot, window),
+                None => return,
+            };
         }
-        if let Some(window) = &mut self.map {
-            window.show(&self.conn, minimap);
+        if let Some(window) = self.scenes.get_mut(&slot) {
+            window.show(&self.conn, scene);
         }
     }
 
-    fn hide_map(&mut self) {
-        if let Some(window) = &mut self.map {
+    fn hide_scene(&mut self, slot: Slot) {
+        if let Some(window) = self.scenes.get_mut(&slot) {
             window.hide(&self.conn);
         }
     }

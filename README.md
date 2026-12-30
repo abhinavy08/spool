@@ -144,10 +144,11 @@ After that:
   ╰──────────────────────────────────────────────────────────────╯
   ```
 
-- **After moving between columns** a small pill flashes up at the top of the
-  screen for a moment: one icon per window, sized by its column, a bar under
-  what's on screen, and the focused window's name and title below. It never
-  takes clicks. Turn it off with `show-position = false`.
+- **After moving around** (left/right, up/down in a stack, or moving a
+  window) a small pill flashes up at the top of the screen for a moment: one
+  icon per window, sized by its column, a bar under what's on screen, and the
+  focused window's name and title below. It never takes clicks. Turn it off
+  with `show-position = false`.
 
   ```
   ╭────────────────────────────╮
@@ -156,6 +157,34 @@ After that:
   │  Terminal — ~/codes/spool  │
   ╰────────────────────────────╯
   ```
+
+- **The shortcut sheet** (`ctrl+alt+/`) shows every key in three columns of
+  sections, as keycaps, each section with its own colour. **Start typing** and
+  it turns into a search over the commands ("wid" finds the four width
+  commands); `↑` / `↓` choose, Enter runs the command, so you don't need to
+  remember its key. Backspace back to empty shows every key again, Esc closes.
+  The first time Spool runs it opens with a short welcome on top.
+
+  ```
+  ╭────────────────────────────────────────────────────────────────────╮
+  │ Hold [⌃][⌥] and press                  type to search · esc to close │
+  │                                                                    │
+  │ ● Move around            ● Rearrange              ● Resize         │
+  │ [H]  focus left          [⇧][H]  move left        [=]  wider       │
+  │ [L]  focus right         [⇧][L]  move right       [-]  narrower    │
+  │ …                        …                        ● Windows  …     │
+  ╰────────────────────────────────────────────────────────────────────╯
+  ```
+
+- **The workspaces overview** (`ctrl+alt+shift+o`) shows every workspace of
+  the display as a row of window cards, top to bottom: the one on screen large
+  and lit, the others smaller and dimmer, an empty one as an empty box. `↑` /
+  `↓` switch workspace while it's open, a click on a card goes to that window
+  (on whichever workspace it is), Esc or Enter closes it.
+- **Key hints** (off by default; `key-hints = true`): hold `ctrl+alt` for half
+  a second without pressing anything and a bar of the most used keys appears
+  at the bottom of the screen. It goes as soon as you press a key or let go.
+  Handy while learning the keys.
 
   On macOS the panels blur what's behind them and show each app's real icon.
   Windows and Linux draw the same layout with solid colours and the app's
@@ -230,7 +259,8 @@ The shortcut list (`ctrl+alt+/`) groups them the same way.
 | --- | --- |
 | `shift+p` | pause / resume tiling |
 | `o` | show / hide the overview of the whole strip |
-| `/` | show all shortcuts |
+| `shift+o` | show / hide every workspace |
+| `/` | show all shortcuts (type to search and run a command) |
 | `shift+,` | reload the config file |
 | `shift+q` | quit (every window is restored) |
 
@@ -269,7 +299,8 @@ for example one for work and one for chat. `ctrl+alt+i` goes down a floor,
 and a floor you leave empty disappears. `shift` with either takes the focused
 window along. Windows on other floors are parked out of sight, and focusing
 one (an app key, the app switcher, a click on its Dock icon) brings its floor
-back. A notice says which floor you're on.
+back. A notice says which floor you're on, and `ctrl+alt+shift+o` shows
+every floor at once.
 
 Workspaces are Spool's own, inside one macOS Space or Windows virtual desktop,
 so switching is instant and needs no system settings.
@@ -375,7 +406,8 @@ defaults and shows what's wrong.
 | `new-window` | `"after-focused"` | where new windows open: `"after-focused"` or `"end"` of the row |
 | `animation-ms` | `0` | slide windows into place over this many ms (`200` reads as a slide); `0` moves them at once |
 | `tile-existing` | `true` | tile windows already open at start; `false` tiles only new ones |
-| `show-position` | `true` | flash the position pill after moving between columns |
+| `show-position` | `true` | flash the position pill after moving around |
+| `key-hints` | `false` | hold `ctrl+alt` for half a second to see a bar of the most used keys |
 | `focus-border` | `true` | draw a border around the active window |
 | `focus-border-color` | `"#f5b43c"` | its colour |
 | `restore-session` | `true` | put windows back in their columns and workspaces when Spool starts again |
@@ -560,7 +592,7 @@ ignored-apps = ["com.apple.calculator"]
   `move-down`, `consume-into-left`, `expel`, `grow-width`, `shrink-width`,
   `grow-height`, `shrink-height`, `cycle-width`,
   `cycle-width-back`, `toggle-full-width`, `center`, `toggle-float`, `focus-floating`, `focus-workspace-up`, `focus-workspace-down`, `move-to-workspace-up`, `move-to-workspace-down`, `close-window`, `bring-previous`, `apply-layout`,
-  `focus-next-display`, `move-to-next-display`, `move-strip-to-next-display`, `retile`, `toggle-pause`, `toggle-overview`, `switcher`, `show-shortcuts`, `open-log`,
+  `focus-next-display`, `move-to-next-display`, `move-strip-to-next-display`, `retile`, `toggle-pause`, `toggle-overview`, `toggle-workspaces`, `switcher`, `show-shortcuts`, `open-log`,
   `open-config`, `reload-config`, `quit`.
 - A wrong key or action name gives a clear error, and `spool check-config`
   catches it before you run.
@@ -651,6 +683,8 @@ those tiled.
   animation frame moves every sliding window, which is the one thing that
   costs real work.
 - `show-position = false`: no pill flashing up after each move.
+- Leave `key-hints` off (the default): with it on, Spool hears every press
+  of a modifier key.
 - Everything else costs nothing while you aren't using it: Spool doesn't
   poll, and sleeps until the OS reports a change.
 

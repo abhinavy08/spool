@@ -102,6 +102,8 @@ pub struct Config {
     pub restore_session: bool,
     /// Briefly show the position in the strip after moving around.
     pub show_position: bool,
+    /// Show a bar of common keys while the shortcut modifiers are held.
+    pub key_hints: bool,
     /// Per-app rules, keyed by lowercase app id.
     pub apps: HashMap<String, AppRule>,
     /// Keys that jump to an app: combo → the app's id as written in the config.
@@ -161,6 +163,9 @@ tile-existing = true
 restore-session = true
 # Show a map of the strip for a moment after moving around (ctrl+alt+o keeps it up).
 show-position = true
+# Hold ctrl+alt for half a second without pressing a key to see a bar of the
+# most used keys; handy while learning them.
+key-hints = false
 # Draw a border around the active window, in the gap around it.
 focus-border = true
 focus-border-color = "#f5b43c"
@@ -256,6 +261,7 @@ pin-floats = false
 "ctrl+alt+shift+pagedown" = "move-to-workspace-down"
 "ctrl+alt+shift+p" = "toggle-pause"
 "ctrl+alt+o" = "toggle-overview"
+"ctrl+alt+shift+o" = "toggle-workspaces"
 "ctrl+alt+space" = "switcher"
 "ctrl+alt+/" = "show-shortcuts"
 "ctrl+alt+shift+," = "reload-config"
@@ -427,6 +433,9 @@ impl Config {
         if let Some(v) = raw.show_position {
             c.show_position = v;
         }
+        if let Some(v) = raw.key_hints {
+            c.key_hints = v;
+        }
         if let Some(v) = raw.pin_floats {
             c.pin_floats = v;
         }
@@ -528,6 +537,7 @@ impl Config {
             tile_existing: true,
             restore_session: true,
             show_position: true,
+            key_hints: false,
             apps: HashMap::new(),
             app_keys: HashMap::new(),
             app_bring_keys: HashMap::new(),
@@ -604,6 +614,7 @@ struct RawConfig {
     tile_existing: Option<bool>,
     restore_session: Option<bool>,
     show_position: Option<bool>,
+    key_hints: Option<bool>,
     focus_border: Option<bool>,
     pin_floats: Option<bool>,
     focus_border_color: Option<String>,

@@ -1,35 +1,38 @@
-//! The overview window on X11: override-redirect (the window manager leaves it
-//! alone, and it is never in `_NET_CLIENT_LIST`, so Spool doesn't tile it),
-//! drawn with core X requests and the same core font as the overlay. While
-//! glancing its input shape is empty, so clicks fall through to the window
-//! underneath; pinned, it takes clicks.
+//! Spool's panels on X11 (overview, shortcut sheet, hint bar...):
+//! override-redirect windows (the window manager leaves them alone, and they
+//! are never in `_NET_CLIENT_LIST`, so Spool doesn't tile them), drawn with
+//! core X requests and the same core font as the overlay. One that takes no
+//! clicks has an empty input shape, so clicks fall through to the window
+//! underneath.
 
 use std::collections::HashMap;
 
 use x11rb::connection::Connection;
 use x11rb::protocol::shape::{self, ConnectionExt as _};
 use x11rb::protocol::xproto::{
-    ChangeGCAux, ClipOrdering, ConfigureWindowAux, ConnectionExt as _, CreateGCAux,
+    ChangeGCAux, ClipOrdering, Colormap, ConfigureWindowAux, ConnectionExt as _, CreateGCAux,
     CreateWindowAux, EventMask, Gcontext, Rectangle, StackMode, Window, WindowClass,
 };
 use x11rb::rust_connection::RustConnection;
 
 use super::chrome::{Glyphs, encode, open_font};
 use super::px;
-use crate::minimap::{
-    Align, BACKDROP, HINT, MapMode, Minimap, Rgb, Rgba, TEXT, TITLE_ALPHA, Tone, ViewMark, palette,
-};
+use crate::minimap::{Align, BACKDROP, Rgb};
+use crate::scene::{Clicks, Item, Lines, Scene};
 
 /// What it shows, kept to redraw on Expose and to find the window under a click.
-pub struct MapWindow {
+pub struct SceneWindow {
     window: Window,
     gc: Gcontext,
     glyphs: Glyphs,
     advance: i16,
     ascent: i16,
     line_height: i16,
+    colormap: Colormap,
+    /// Each colour's pixel, allocated the first time a scene uses it.
     pixels: HashMap<Rgb, u32>,
-    map: Option<Minimap>,
+    fallback: u32,
+    scene: Option<Scene>,
 }
 
 fn rectangle(r: spool_core::Rect) -> Rectangle {
@@ -42,32 +45,41 @@ fn rectangle(r: spool_core::Rect) -> Rectangle {
     }
 }
 
-impl MapWindow {
-    pub fn create(conn: &RustConnection, root: Window) -> Option<MapWindow> {
+/// Every flat colour a scene paints with.
+fn colors(scene: &Scene) -> impl Iterator<Item = Rgb> + '_ {
+    std::iter::once(BACKDROP).chain(scene.items.iter().flat_map(|item| {
+        match item {
+            Item::Shape(s) => vec![Some(s.fill.flat), s.edge.map(|(p, _)| p.flat)],
+            Item::Text(t) => vec![Some(t.color.flat), Some(t.under)],
+            Item::Icon(i) => vec![Some(i.chip.flat), Some(i.ink.flat)],
+        }
+        .into_iter()
+        .flatten()
+    }))
+}
+
+impl SceneWindow {
+    pub fn create(conn: &RustConnection, root: Window) -> Option<SceneWindow> {
         let screen = conn.setup().roots.first()?;
-        let colormap = screen.default_colormap;
-        let pixels: HashMap<Rgb, u32> = palette()
-            .into_iter()
-            .map(|rgb @ Rgb(r, g, b)| {
-                let pixel = conn
-                    .alloc_color(
-                        colormap,
-                        u16::from(r) << 8,
-                        u16::from(g) << 8,
-                        u16::from(b) << 8,
-                    )
-                    .ok()
-                    .and_then(|c| c.reply().ok())
-                    .map_or(screen.white_pixel, |c| c.pixel);
-                (rgb, pixel)
-            })
-            .collect();
         let (font, glyphs) = open_font(conn)?;
         let metrics = conn.query_font(font).ok()?.reply().ok()?;
         let window = conn.generate_id().ok()?;
+        let mut this = SceneWindow {
+            window,
+            gc: 0,
+            glyphs,
+            advance: metrics.max_bounds.character_width.max(1),
+            ascent: metrics.font_ascent,
+            line_height: metrics.font_ascent + metrics.font_descent,
+            colormap: screen.default_colormap,
+            pixels: HashMap::new(),
+            fallback: screen.black_pixel,
+            scene: None,
+        };
+        this.allocate(conn, [BACKDROP].into_iter());
         let aux = CreateWindowAux::new()
             .override_redirect(1)
-            .background_pixel(pixels.get(&BACKDROP).copied().unwrap_or(screen.black_pixel))
+            .background_pixel(this.pixel(BACKDROP))
             .event_mask(EventMask::EXPOSURE | EventMask::BUTTON_PRESS);
         conn.create_window(
             0,
@@ -83,33 +95,50 @@ impl MapWindow {
             &aux,
         )
         .ok()?;
-        let gc = conn.generate_id().ok()?;
-        conn.create_gc(gc, window, &CreateGCAux::new().font(font).line_width(2))
-            .ok()?;
-        _ = conn.close_font(font);
-        Some(MapWindow {
+        this.gc = conn.generate_id().ok()?;
+        conn.create_gc(
+            this.gc,
             window,
-            gc,
-            glyphs,
-            advance: metrics.max_bounds.character_width.max(1),
-            ascent: metrics.font_ascent,
-            line_height: metrics.font_ascent + metrics.font_descent,
-            pixels,
-            map: None,
-        })
+            &CreateGCAux::new().font(font).line_width(2),
+        )
+        .ok()?;
+        _ = conn.close_font(font);
+        Some(this)
+    }
+
+    /// Pixels for colours not seen before; one round trip each, once.
+    fn allocate(&mut self, conn: &RustConnection, colors: impl Iterator<Item = Rgb>) {
+        for rgb @ Rgb(r, g, b) in colors {
+            if self.pixels.contains_key(&rgb) {
+                continue;
+            }
+            let pixel = conn
+                .alloc_color(
+                    self.colormap,
+                    u16::from(r) << 8,
+                    u16::from(g) << 8,
+                    u16::from(b) << 8,
+                )
+                .ok()
+                .and_then(|c| c.reply().ok())
+                .map_or(self.fallback, |c| c.pixel);
+            self.pixels.insert(rgb, pixel);
+        }
     }
 
     pub fn window(&self) -> Window {
         self.window
     }
 
-    pub fn shown(&self) -> Option<&Minimap> {
-        self.map.as_ref()
+    pub fn shown(&self) -> Option<&Scene> {
+        self.scene.as_ref()
     }
 
-    pub fn show(&mut self, conn: &RustConnection, map: &Minimap) {
-        match map.mode {
-            MapMode::Glance => {
+    pub fn show(&mut self, conn: &RustConnection, scene: &Scene) {
+        let wanted: Vec<Rgb> = colors(scene).collect();
+        self.allocate(conn, wanted.into_iter());
+        match scene.clicks {
+            Clicks::Pass => {
                 _ = conn.shape_rectangles(
                     shape::SO::SET,
                     shape::SK::INPUT,
@@ -121,7 +150,7 @@ impl MapWindow {
                 );
             }
             // No mask: the input shape is the whole window again.
-            MapMode::Pinned => {
+            Clicks::Take => {
                 _ = conn.shape_mask(
                     shape::SO::SET,
                     shape::SK::INPUT,
@@ -132,7 +161,7 @@ impl MapWindow {
                 );
             }
         }
-        let f = rectangle(map.frame);
+        let f = rectangle(scene.frame);
         let aux = ConfigureWindowAux::new()
             .x(i32::from(f.x))
             .y(i32::from(f.y))
@@ -141,17 +170,17 @@ impl MapWindow {
             .stack_mode(StackMode::ABOVE);
         _ = conn.configure_window(self.window, &aux);
         _ = conn.map_window(self.window);
-        self.map = Some(map.clone());
+        self.scene = Some(scene.clone());
         self.draw(conn);
     }
 
     pub fn hide(&mut self, conn: &RustConnection) {
         _ = conn.unmap_window(self.window);
-        self.map = None;
+        self.scene = None;
     }
 
     fn pixel(&self, rgb: Rgb) -> u32 {
-        self.pixels.get(&rgb).copied().unwrap_or(0)
+        self.pixels.get(&rgb).copied().unwrap_or(self.fallback)
     }
 
     fn fill(&self, conn: &RustConnection, r: spool_core::Rect, color: Rgb) {
@@ -178,8 +207,7 @@ impl MapWindow {
         align: Align,
     ) {
         let r = rectangle(area);
-        let room = usize::try_from(i32::from(r.width) / i32::from(self.advance)).unwrap_or(0);
-        let text = fit(text, room, self.glyphs);
+        let text = fit(text, self.room(area), self.glyphs);
         if text.is_empty() {
             return;
         }
@@ -201,56 +229,81 @@ impl MapWindow {
         _ = conn.image_text16(self.window, self.gc, x, y, &chars);
     }
 
-    /// Paints the map; also the answer to every Expose. Core X has no rounded
-    /// corners or alpha, so this is the same picture with square corners and
-    /// the colours already blended.
+    /// How many characters of the fixed-width font fit across `area`.
+    fn room(&self, area: spool_core::Rect) -> usize {
+        usize::try_from(i32::from(rectangle(area).width) / i32::from(self.advance)).unwrap_or(0)
+    }
+
+    /// Paints the scene; also the answer to every Expose. Core X has no
+    /// rounded corners, alpha or font sizes, so this is the same picture with
+    /// square corners, the colours already blended and one font.
     pub fn draw(&self, conn: &RustConnection) {
-        let Some(map) = &self.map else { return };
+        let Some(scene) = &self.scene else { return };
         _ = conn.clear_area(false, self.window, 0, 0, 0, 0);
-        let k = map.scale;
-        let mark = || {
-            self.fill(conn, map.view, map.view_mark.fill().over(BACKDROP));
-            if let Some(edge) = map.view_mark.edge() {
-                self.outline(conn, map.view, edge.over(BACKDROP), 1);
+        for item in &scene.items {
+            match item {
+                Item::Shape(shape) => {
+                    self.fill(conn, shape.rect, shape.fill.flat);
+                    if let Some((edge, width)) = shape.edge {
+                        let width = u32::try_from(px(width)).unwrap_or(1);
+                        self.outline(conn, shape.rect, edge.flat, width);
+                    }
+                }
+                Item::Text(text) => {
+                    let (color, under) = (text.color.flat, text.under);
+                    match text.lines {
+                        Lines::One => {
+                            self.line(conn, &text.text, text.rect, color, under, text.align);
+                        }
+                        Lines::Two => {
+                            let lines = wrap(&text.text, self.room(text.rect));
+                            let height = text.rect.height / 2.0;
+                            for (i, line) in (0u32..).zip(&lines) {
+                                let n = f64::from(u32::try_from(lines.len()).unwrap_or(1));
+                                let top = text.rect.y + (text.rect.height - n * height) / 2.0;
+                                let area = spool_core::Rect::new(
+                                    text.rect.x,
+                                    top + f64::from(i) * height,
+                                    text.rect.width,
+                                    height,
+                                );
+                                self.line(conn, line, area, color, under, text.align);
+                            }
+                        }
+                    }
+                }
+                // No icons from core X: the app's first letter on a chip instead.
+                Item::Icon(icon) => {
+                    self.fill(conn, icon.rect, icon.chip.flat);
+                    let (ink, chip) = (icon.ink.flat, icon.chip.flat);
+                    self.line(conn, &icon.letter, icon.rect, ink, chip, Align::Center);
+                }
             }
-        };
-        if map.view_mark == ViewMark::Lens {
-            mark();
-        }
-        for tile in &map.tiles {
-            let look = tile.look;
-            self.fill(conn, tile.rect, look.flat_fill());
-            if let Some(ring) = look.ring() {
-                let width = u32::try_from(super::px(2.0 * k)).unwrap_or(2);
-                self.outline(conn, tile.rect, ring, width);
-            }
-            // No icons from core X: the app's first letter on a chip instead.
-            if let Some(at) = tile.icon {
-                self.fill(conn, at, look.flat_chip());
-                let (text, chip) = (look.flat_text(), look.flat_chip());
-                self.line(conn, &tile.letter, at, text, chip, Align::Center);
-            }
-            if !tile.label.is_empty() {
-                let (text, fill) = (look.flat_text(), look.flat_fill());
-                self.line(conn, &tile.label, tile.name_rect, text, fill, Align::Left);
-            }
-            if let Some(at) = tile.title_rect.filter(|_| !tile.title.is_empty()) {
-                let faint = Rgba::new(TEXT, look.text().alpha * TITLE_ALPHA).over(look.flat_fill());
-                self.line(conn, &tile.title, at, faint, look.flat_fill(), Align::Left);
-            }
-        }
-        if map.view_mark == ViewMark::Bar {
-            mark();
-        }
-        for note in &map.notes {
-            let color = match note.tone {
-                Tone::Strong => TEXT,
-                Tone::Hint => HINT.over(BACKDROP),
-            };
-            self.line(conn, &note.text, note.rect, color, BACKDROP, note.align);
         }
         _ = conn.flush();
     }
+}
+
+/// `text` broken at spaces into at most two lines of `room` characters; the
+/// second is cut short by [`fit`] when drawn.
+fn wrap(text: &str, room: usize) -> Vec<String> {
+    if text.chars().count() <= room {
+        return vec![text.to_owned()];
+    }
+    let mut first = String::new();
+    let mut words = text.split(' ');
+    for word in words.by_ref() {
+        let wanted = first.chars().count() + usize::from(!first.is_empty()) + word.chars().count();
+        if wanted > room && !first.is_empty() {
+            let rest: Vec<&str> = std::iter::once(word).chain(words).collect();
+            return vec![first, rest.join(" ")];
+        }
+        if !first.is_empty() {
+            first.push(' ');
+        }
+        first.push_str(word);
+    }
+    vec![first]
 }
 
 /// `label` cut to `room` characters, marking the cut.
@@ -279,5 +332,14 @@ mod tests {
         assert_eq!(fit("Terminal", 5, Glyphs::Unicode), "Term…");
         assert_eq!(fit("Terminal", 5, Glyphs::Ascii), "Term.");
         assert_eq!(fit("Terminal", 1, Glyphs::Unicode), "");
+    }
+
+    #[test]
+    fn long_text_wraps_at_a_space() {
+        assert_eq!(wrap("close it", 20), vec!["close it"]);
+        assert_eq!(
+            wrap("send every window here to the next display", 20),
+            vec!["send every window", "here to the next display"]
+        );
     }
 }

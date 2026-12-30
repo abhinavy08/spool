@@ -49,7 +49,8 @@ use windows::Win32::UI::HiDpi::{
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, HOT_KEY_MODIFIERS, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT,
     KEYEVENTF_KEYUP, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, RegisterHotKey,
-    SendInput, UnregisterHotKey, VIRTUAL_KEY, VK_LBUTTON, VK_MENU, VK_RBUTTON,
+    SendInput, UnregisterHotKey, VIRTUAL_KEY, VK_CONTROL, VK_LBUTTON, VK_LCONTROL, VK_LMENU,
+    VK_LSHIFT, VK_LWIN, VK_MENU, VK_RBUTTON, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PWSTR, w};
@@ -57,7 +58,8 @@ use windows::core::{PWSTR, w};
 use self::chrome::{OverlayWindow, TrayIcon};
 use super::PlatformError;
 use crate::app::{App, Backend, Flow, Input, ScrollUnavailable, Setup};
-use crate::minimap::{Minimap, Rgb};
+use crate::minimap::Rgb;
+use crate::scene::{Scene, Slot};
 use crate::ui::{FocusBorder, Overlay, Tray};
 
 pub use self::doctor::doctor;
@@ -73,6 +75,9 @@ const WM_SPOOL_TRAY_CLICK: u32 = WM_APP + 5;
 const WM_SPOOL_TRAY_RESET: u32 = WM_APP + 6;
 /// Posted to the thread: a click on the overview; `lParam` as in WM_LBUTTONDOWN.
 const WM_SPOOL_MAP_CLICK: u32 = WM_APP + 7;
+/// Posted to the thread by the keyboard hook: the held modifiers, as
+/// [`Modifiers`] bits in `wParam`.
+const WM_SPOOL_MODIFIERS: u32 = WM_APP + 8;
 
 /// The WinEvents we listen to, each with its own hook so the system only
 /// marshals these (a range hook would forward every name/value change system-wide).
@@ -163,11 +168,10 @@ pub fn run(setup: Setup) -> Result<(), Report<PlatformError>> {
                 }
                 WM_SPOOL_MAP_CLICK => {
                     let at = map::click_point(msg.lParam);
-                    let picked = app
-                        .backend_mut()
-                        .map
-                        .as_ref()
-                        .and_then(|(_, map)| map.hit(at));
+                    let slot = Slot::ALL.into_iter().find(|s| s.index() == msg.wParam.0);
+                    let picked = slot
+                        .and_then(|slot| app.backend_mut().scenes.get(&slot))
+                        .and_then(|(_, scene)| scene.hit(at));
                     if let Some(window) = picked {
                         inputs.push(Input::Pick(window));
                     }
@@ -176,6 +180,10 @@ pub fn run(setup: Setup) -> Result<(), Report<PlatformError>> {
                     if let Some(tray) = &app.backend_mut().tray {
                         tray.readd();
                     }
+                }
+                WM_SPOOL_MODIFIERS => {
+                    let bits = u8::try_from(msg.wParam.0).unwrap_or(0);
+                    inputs.push(Input::Modifiers(Modifiers::from_bits_truncate(bits)));
                 }
                 _ => {
                     // SAFETY: standard dispatch of a message we just removed.
@@ -405,10 +413,93 @@ struct WinBackend {
     message_window: Option<HWND>,
     tray: Option<TrayIcon>,
     overlay: Option<OverlayWindow>,
-    /// The overview window, and what it shows (to find the window under a click).
-    map: Option<(map::MapWindow, Minimap)>,
+    /// Spool's panels, made on first use, and what each shows (to find the
+    /// window under a click).
+    scenes: HashMap<Slot, (map::SceneWindow, Scene)>,
     /// The window whose native border is coloured as the active one.
     bordered: Option<WindowId>,
+    /// Watches the modifier keys while the hint bar is on.
+    modifier_hook: Option<ModifierHook>,
+}
+
+/// A low-level keyboard hook that posts [`WM_SPOOL_MODIFIERS`] whenever a
+/// modifier key goes down or up. It runs on this thread (through its message
+/// loop) and never swallows a key.
+struct ModifierHook(HHOOK);
+
+impl ModifierHook {
+    fn install() -> Option<ModifierHook> {
+        // SAFETY: a hook procedure in this module, for this process's thread.
+        unsafe {
+            let instance = windows::Win32::System::LibraryLoader::GetModuleHandleW(None).ok();
+            SetWindowsHookExW(
+                WH_KEYBOARD_LL,
+                Some(modifier_hook),
+                instance.map(Into::into),
+                0,
+            )
+            .ok()
+            .map(ModifierHook)
+        }
+    }
+}
+
+impl Drop for ModifierHook {
+    fn drop(&mut self) {
+        // SAFETY: a hook we installed and haven't removed.
+        unsafe { _ = UnhookWindowsHookEx(self.0) };
+    }
+}
+
+/// Which [`Modifiers`] flag a virtual key is, if it's a modifier.
+fn modifier_of(vk: VIRTUAL_KEY) -> Option<Modifiers> {
+    match vk {
+        VK_CONTROL | VK_LCONTROL | VK_RCONTROL => Some(Modifiers::CTRL),
+        VK_MENU | VK_LMENU | VK_RMENU => Some(Modifiers::ALT),
+        VK_SHIFT | VK_LSHIFT | VK_RSHIFT => Some(Modifiers::SHIFT),
+        VK_LWIN | VK_RWIN => Some(Modifiers::SUPER),
+        _ => None,
+    }
+}
+
+unsafe extern "system" fn modifier_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if code >= 0 {
+        // SAFETY: for WH_KEYBOARD_LL, lParam points at the event's KBDLLHOOKSTRUCT.
+        let info = unsafe { (lparam.0 as *const KBDLLHOOKSTRUCT).as_ref() };
+        let changed = info
+            .and_then(|i| u16::try_from(i.vkCode).ok())
+            .and_then(|vk| modifier_of(VIRTUAL_KEY(vk)));
+        if let Some(changed) = changed {
+            // The key state doesn't include this event yet: add or take it.
+            let down = |vk: VIRTUAL_KEY| unsafe { GetAsyncKeyState(i32::from(vk.0)) } < 0;
+            let mut held = [
+                (VK_CONTROL, Modifiers::CTRL),
+                (VK_MENU, Modifiers::ALT),
+                (VK_SHIFT, Modifiers::SHIFT),
+                (VK_LWIN, Modifiers::SUPER),
+                (VK_RWIN, Modifiers::SUPER),
+            ]
+            .into_iter()
+            .filter(|(vk, _)| down(*vk))
+            .fold(Modifiers::empty(), |acc, (_, m)| acc | m);
+            let pressed = matches!(
+                u32::try_from(wparam.0).unwrap_or(0),
+                WM_KEYDOWN | WM_SYSKEYDOWN
+            );
+            held.set(changed, pressed);
+            // SAFETY: posting to our own thread, which runs this hook.
+            unsafe {
+                _ = PostThreadMessageW(
+                    windows::Win32::System::Threading::GetCurrentThreadId(),
+                    WM_SPOOL_MODIFIERS,
+                    WPARAM(usize::from(held.bits())),
+                    LPARAM(0),
+                );
+            }
+        }
+    }
+    // SAFETY: passing the event on, as every hook must.
+    unsafe { CallNextHookEx(None, code, wparam, lparam) }
 }
 
 impl WinBackend {
@@ -711,6 +802,15 @@ impl Backend for WinBackend {
         }
     }
 
+    fn watch_modifiers(&mut self, on: bool) -> Result<(), &'static str> {
+        self.modifier_hook = None;
+        if on {
+            let hook = ModifierHook::install();
+            self.modifier_hook = Some(hook.ok_or("Windows refused the keyboard hook")?);
+        }
+        Ok(())
+    }
+
     fn show_overlay(&mut self, overlay: &Overlay) {
         self.overlay
             .get_or_insert_with(OverlayWindow::new)
@@ -737,16 +837,17 @@ impl Backend for WinBackend {
         (!text.is_empty()).then(|| String::from_utf16_lossy(&text))
     }
 
-    fn show_map(&mut self, minimap: &Minimap) {
+    fn show_scene(&mut self, slot: Slot, scene: &Scene) {
         let (window, shown) = self
-            .map
-            .get_or_insert_with(|| (map::MapWindow::new(), minimap.clone()));
-        window.show(minimap);
-        shown.clone_from(minimap);
+            .scenes
+            .entry(slot)
+            .or_insert_with(|| (map::SceneWindow::new(slot), scene.clone()));
+        window.show(scene);
+        shown.clone_from(scene);
     }
 
-    fn hide_map(&mut self) {
-        if let Some((window, _)) = &self.map {
+    fn hide_scene(&mut self, slot: Slot) {
+        if let Some((window, _)) = self.scenes.get(&slot) {
             window.hide();
         }
     }

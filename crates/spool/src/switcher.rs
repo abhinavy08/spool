@@ -152,7 +152,7 @@ impl Switcher {
     }
 }
 
-enum Edit {
+pub enum Edit {
     Erase,
     Up,
     Down,
@@ -160,7 +160,8 @@ enum Edit {
     Close,
 }
 
-fn typed(key: Key) -> Option<char> {
+/// The character a key types into a search field, if any.
+pub fn typed(key: Key) -> Option<char> {
     let name = key.name();
     let mut chars = name.chars();
     match (chars.next(), chars.next()) {
@@ -170,7 +171,8 @@ fn typed(key: Key) -> Option<char> {
     }
 }
 
-fn command(key: Key) -> Option<Edit> {
+/// What a key does to a search field, if it edits rather than types.
+pub fn command(key: Key) -> Option<Edit> {
     match key {
         Key::Backspace | Key::Delete => Some(Edit::Erase),
         Key::Up => Some(Edit::Up),

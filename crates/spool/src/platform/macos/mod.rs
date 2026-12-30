@@ -42,6 +42,7 @@ use self::chrome::{MenuBar, OverlayPanel};
 use self::sys::*;
 use super::PlatformError;
 use crate::app::{App, Flow, Setup};
+use crate::scene::Slot;
 use crate::ui::{Anchor, MenuEntry, Overlay, Tray};
 
 pub use self::doctor::doctor;
@@ -104,8 +105,10 @@ pub enum Raw {
     Recheck(Pid),
     /// A menu bar menu item was picked; its tag.
     Menu(isize),
-    /// A click in the overview, panel-local.
-    MapClick(Point),
+    /// The modifier keys held now.
+    Modifiers(spool_core::Modifiers),
+    /// A click in one of Spool's panels, panel-local.
+    SceneClick(crate::scene::Slot, Point),
     /// Something happened to the config file or its folder.
     ConfigTouched,
 }
@@ -498,22 +501,38 @@ pub fn preview_ui() -> Result<(), Report<PlatformError>> {
     ));
     let panel = OverlayPanel::new(mtm);
     let config = spool_core::Config::default();
-    let frames: [(String, Anchor); 2] = [
-        (crate::ui::welcome_text(&config), Anchor::Center),
-        (
-            "⚠ ctrl+alt+h is taken by another app".to_owned(),
-            Anchor::Bottom,
-        ),
-    ];
     NSApplication::sharedApplication(mtm).finishLaunching();
-    for (text, anchor) in frames {
-        panel.show(&Overlay {
-            text,
-            anchor,
-            screen,
-        });
-        pump_events(mtm, 4.0);
+    // The welcome sheet, then the command search, then the workspaces overview.
+    let below_menu_bar = spool_core::Rect::new(
+        screen.x,
+        screen.y + 40.0,
+        screen.width,
+        screen.height - 40.0,
+    );
+    let sheets = chrome::ScenePanel::new(mtm, Rc::new(Inbox::default()), Slot::Panel);
+    let shortcuts = crate::ui::Shortcuts::new(&config);
+    sheets.show(&crate::sheet::sheet(&shortcuts, below_menu_bar, 1.0, true));
+    pump_events(mtm, 4.0);
+    let mut search = crate::sheet::Sheet::new(shortcuts.clone(), false);
+    for key in [spool_core::Key::W, spool_core::Key::I, spool_core::Key::D] {
+        search.key(key);
     }
+    search.key(spool_core::Key::Down);
+    sheets.show(&search.scene(below_menu_bar, 1.0));
+    pump_events(mtm, 4.0);
+    sheets.show(&crate::workspaces::scene(
+        &sample_workspaces(below_menu_bar),
+        |id| Some(format!("window {}", id.0)),
+        1.0,
+    ));
+    pump_events(mtm, 4.0);
+    sheets.hide();
+    panel.show(&Overlay {
+        text: "⚠ ctrl+alt+h is taken by another app".to_owned(),
+        anchor: Anchor::Bottom,
+        screen,
+    });
+    pump_events(mtm, 3.0);
     panel.hide();
 
     // The overview of a made-up strip, pinned so it takes clicks.
@@ -536,24 +555,18 @@ pub fn preview_ui() -> Result<(), Report<PlatformError>> {
         1.0,
     )
     .with_titles(title_of);
-    let map_panel = chrome::MapPanel::new(mtm, inbox.clone());
+    let map = map.scene();
+    let map_panel = chrome::ScenePanel::new(mtm, inbox.clone(), Slot::Map);
     map_panel.show(&map);
     // And the pill that flashes up after moving around.
-    // Below the menu bar, as a real display's usable area would put it.
-    let below_menu_bar = spool_core::Rect::new(
-        screen.x,
-        screen.y + 40.0,
-        screen.width,
-        screen.height - 40.0,
-    );
     let glance = crate::minimap::Minimap::new(
         &sample_overview(below_menu_bar),
         crate::minimap::MapMode::Glance,
         1.0,
     )
     .with_titles(title_of);
-    let pill = chrome::MapPanel::new(mtm, Rc::new(Inbox::default()));
-    pill.show(&glance);
+    let pill = chrome::ScenePanel::new(mtm, Rc::new(Inbox::default()), Slot::Hints);
+    pill.show(&glance.scene());
     // The active-window border, around a made-up window.
     let border = chrome::BorderPanel::new(mtm);
     border.show(&crate::ui::FocusBorder {
@@ -563,12 +576,58 @@ pub fn preview_ui() -> Result<(), Report<PlatformError>> {
         width: crate::ui::FOCUS_BORDER_WIDTH,
     });
     pump_events(mtm, 8.0);
+    map_panel.hide();
+    pill.hide();
+    border.hide();
+    // The hint bar, as when ctrl+opt are held for a moment.
+    if let Some(bar) = crate::hints::scene(&shortcuts, below_menu_bar, 1.0) {
+        let hints = chrome::ScenePanel::new(mtm, Rc::new(Inbox::default()), Slot::Hints);
+        hints.show(&bar);
+        pump_events(mtm, 4.0);
+    }
     for raw in inbox.take() {
-        if let Raw::MapClick(at) = raw {
+        if let Raw::SceneClick(_, at) = raw {
             println!("clicked {at:?}: window {:?}", map.hit(at));
         }
     }
     Ok(())
+}
+
+/// Three workspaces: two windows above, the sample strip, an empty one below.
+#[cfg(debug_assertions)]
+fn sample_workspaces(screen: spool_core::Rect) -> spool_core::Workspaces {
+    let strip = sample_overview(screen);
+    let above = spool_core::WorkspaceRow {
+        columns: strip
+            .columns
+            .iter()
+            .skip(strip.columns.len().saturating_sub(2))
+            .cloned()
+            .map(|mut c| {
+                c.windows.iter_mut().for_each(|w| {
+                    w.id = spool_core::WindowId(w.id.0 + 10);
+                    w.focused = false;
+                });
+                c
+            })
+            .collect(),
+        view: strip.view,
+    };
+    spool_core::Workspaces {
+        area: strip.area,
+        current: 1,
+        rows: vec![
+            above,
+            spool_core::WorkspaceRow {
+                columns: strip.columns,
+                view: strip.view,
+            },
+            spool_core::WorkspaceRow {
+                columns: Vec::new(),
+                view: strip.view,
+            },
+        ],
+    }
 }
 
 /// Six windows, one pair stacked, with the view on the second and third columns.

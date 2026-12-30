@@ -3,12 +3,16 @@
 mod app;
 mod config_file;
 mod doctor;
+mod hints;
 mod icon;
 mod instance;
 mod minimap;
 mod platform;
+mod scene;
+mod sheet;
 mod switcher;
 mod ui;
+mod workspaces;
 
 use std::io::Write;
 use std::path::{Path, PathBuf};

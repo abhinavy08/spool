@@ -9,7 +9,9 @@
 //! Everything is laid out here, in pixels, so a backend only paints rounded
 //! rectangles, icons and text, and all three platforms show the same picture.
 
-use spool_core::{Overview, Point, Rect, Span, WindowId};
+use spool_core::{Overview, Rect, Span, WindowId};
+
+use crate::scene::{Clicks, Lines, Scene, Weight};
 
 // The panel, in points.
 /// Space around the tiles inside the panel.
@@ -102,26 +104,6 @@ impl Look {
     pub fn ring(self) -> Option<Rgb> {
         (self == Look::Focused).then_some(ACCENT)
     }
-
-    /// Behind the letter that stands in for an app's icon where there is none.
-    pub fn chip(self) -> Rgba {
-        Rgba::new(WHITE, 0.16)
-    }
-
-    /// [`Look::fill`] as it looks over the backdrop.
-    pub fn flat_fill(self) -> Rgb {
-        self.fill().over(BACKDROP)
-    }
-
-    /// [`Look::text`] as it looks over the tile.
-    pub fn flat_text(self) -> Rgb {
-        self.text().over(self.flat_fill())
-    }
-
-    /// [`Look::chip`] as it looks over the tile.
-    pub fn flat_chip(self) -> Rgb {
-        self.chip().over(self.flat_fill())
-    }
 }
 
 /// How the on-screen part of the strip is marked.
@@ -149,10 +131,6 @@ impl ViewMark {
         }
     }
 
-    #[cfg_attr(
-        target_os = "linux",
-        allow(dead_code, reason = "core X draws square corners")
-    )]
     pub fn radius(self) -> f64 {
         match self {
             ViewMark::Lens => 14.0,
@@ -211,30 +189,6 @@ const WHITE: Rgb = Rgb(0xff, 0xff, 0xff);
 pub const TITLE_ALPHA: f64 = 0.72;
 /// The panel's footer.
 pub const HINT: Rgba = Rgba::new(TEXT, 0.7);
-
-/// Every flat colour the map uses, for painters that allocate them up front.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code, reason = "X11 only"))]
-pub fn palette() -> Vec<Rgb> {
-    let mut colors = vec![
-        BACKDROP,
-        ACCENT,
-        TEXT,
-        HINT.over(BACKDROP),
-        ViewMark::Lens.fill().over(BACKDROP),
-        ViewMark::Bar.fill().over(BACKDROP),
-    ];
-    colors.extend(ViewMark::Lens.edge().map(|e| e.over(BACKDROP)));
-    for look in [Look::Focused, Look::OnScreen, Look::OffScreen] {
-        let title = Rgba::new(TEXT, look.text().alpha * TITLE_ALPHA);
-        colors.extend([
-            look.flat_fill(),
-            look.flat_text(),
-            look.flat_chip(),
-            title.over(look.flat_fill()),
-        ]);
-    }
-    colors
-}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Tile {
@@ -510,19 +464,102 @@ impl Minimap {
             scale: k,
         }
     }
+}
 
-    /// The window whose tile holds a panel-local point.
-    pub fn hit(&self, at: Point) -> Option<WindowId> {
-        self.tiles
-            .iter()
-            .find(|tile| tile.rect.contains(at))
-            .map(|tile| tile.window)
+impl Minimap {
+    /// The map as a picture to paint.
+    pub fn scene(&self) -> Scene {
+        let k = self.scale;
+        let clicks = match self.mode {
+            MapMode::Pinned => Clicks::Take,
+            MapMode::Glance => Clicks::Pass,
+        };
+        let mut scene = Scene::new(self.frame, self.radius, clicks, k);
+        let mark = |scene: &mut Scene| {
+            let (fill, radius) = (self.view_mark.fill(), self.view_mark.radius() * k);
+            match self.view_mark.edge() {
+                Some(edge) => scene.edged(self.view, fill, (edge, 1.0), BACKDROP, radius),
+                None => scene.shape(self.view, fill, BACKDROP, radius),
+            }
+        };
+        let lit = match self.view_mark {
+            ViewMark::Lens => mark(&mut scene),
+            ViewMark::Bar => BACKDROP,
+        };
+        for tile in &self.tiles {
+            let under = if tile.look == Look::OffScreen {
+                BACKDROP
+            } else {
+                lit
+            };
+            tile.paint(&mut scene, under, k);
+        }
+        if self.view_mark == ViewMark::Bar {
+            mark(&mut scene);
+        }
+        for note in &self.notes {
+            let (size, weight, color) = match note.tone {
+                Tone::Strong => (12.0 * k, Weight::Medium, Rgba::new(TEXT, 1.0)),
+                Tone::Hint => (11.0 * k, Weight::Regular, HINT),
+            };
+            let text = note.text.clone();
+            scene.text(
+                note.rect,
+                text,
+                size,
+                weight,
+                color,
+                BACKDROP,
+                note.align,
+                Lines::One,
+            );
+        }
+        scene
+    }
+}
+
+impl Tile {
+    /// Draws the tile over `under` and makes it a click target.
+    pub fn paint(&self, scene: &mut Scene, under: Rgb, k: f64) {
+        let look = self.look;
+        let fill = match look.ring() {
+            Some(ring) => scene.edged(
+                self.rect,
+                look.fill(),
+                (Rgba::new(ring, 1.0), 2.0 * k),
+                under,
+                self.radius,
+            ),
+            None => scene.shape(self.rect, look.fill(), under, self.radius),
+        };
+        let text = look.text();
+        if let Some(at) = self.icon {
+            scene.icon(at, &self.app_id, &self.letter, text.alpha, fill);
+        }
+        let name = self.label.clone();
+        let (medium, left, one) = (Weight::Medium, Align::Left, Lines::One);
+        scene.text(
+            self.name_rect,
+            name,
+            12.0 * k,
+            medium,
+            text,
+            fill,
+            left,
+            one,
+        );
+        if let Some(at) = self.title_rect {
+            let faint = Rgba::new(text.rgb, text.alpha * TITLE_ALPHA);
+            let title = self.title.clone();
+            scene.text(at, title, 11.0 * k, Weight::Regular, faint, fill, left, one);
+        }
+        scene.targets.push((self.rect, self.window));
     }
 }
 
 /// A panel tile: the icon and name on one row at the top, the title under
 /// them when the tile is tall enough, the name alone when it's very short.
-fn tile(window: &spool_core::OverviewWindow, on_screen: bool, rect: Rect, k: f64) -> Tile {
+pub fn tile(window: &spool_core::OverviewWindow, on_screen: bool, rect: Rect, k: f64) -> Tile {
     let look = match (window.focused, on_screen) {
         (true, _) => Look::Focused,
         (false, true) => Look::OnScreen,
@@ -731,7 +768,7 @@ pub fn label(app_name: &str) -> String {
 mod tests {
     use std::collections::HashMap;
 
-    use spool_core::{OverviewColumn, OverviewWindow};
+    use spool_core::{OverviewColumn, OverviewWindow, Point};
 
     use super::*;
 
@@ -940,12 +977,15 @@ mod tests {
     fn clicking_a_tile_picks_its_window() {
         let map = Minimap::new(&overview(), MapMode::Pinned, 1.0);
         let centre = |i: usize| map.tiles[i].rect.center();
-        assert_eq!(map.hit(centre(4)), Some(WindowId(5)));
-        assert_eq!(map.hit(centre(2)), Some(WindowId(3)));
+        let scene = map.scene();
+        assert_eq!(scene.hit(centre(4)), Some(WindowId(5)));
+        assert_eq!(scene.hit(centre(2)), Some(WindowId(3)));
         assert_eq!(
-            map.hit(Point::new(1.0, 1.0)),
+            scene.hit(Point::new(1.0, 1.0)),
             None,
             "the padding picks nothing"
         );
+        let glance = Minimap::new(&overview(), MapMode::Glance, 1.0).scene();
+        assert_eq!(glance.hit(centre(4)), None, "the pill lets clicks through");
     }
 }

@@ -126,6 +126,8 @@ pub enum Command {
     ShowShortcuts,
     /// Handled by the app: show or hide the map of the whole strip.
     ToggleOverview,
+    /// Handled by the app: show or hide every workspace of the display.
+    ToggleWorkspaces,
     /// Handled by the app: find a window by typing its app or title.
     Switcher,
     /// Handled by the app: open the config file in a text editor.
@@ -139,7 +141,7 @@ pub enum Command {
 }
 
 /// Commands with a fixed name, in the order help texts list them.
-const NAMED: [(Command, &str, &str); 42] = [
+const NAMED: [(Command, &str, &str); 43] = [
     (
         Command::FocusLeft,
         "focus-left",
@@ -269,6 +271,11 @@ const NAMED: [(Command, &str, &str); 42] = [
         "show / hide the map of the strip",
     ),
     (
+        Command::ToggleWorkspaces,
+        "toggle-workspaces",
+        "show / hide every workspace",
+    ),
+    (
         Command::Switcher,
         "switcher",
         "find a window by typing its app or title",
@@ -328,6 +335,7 @@ impl Command {
             self,
             Command::ShowShortcuts
                 | Command::ToggleOverview
+                | Command::ToggleWorkspaces
                 | Command::Switcher
                 | Command::OpenConfig
                 | Command::OpenLog
@@ -378,6 +386,7 @@ impl Command {
             | Command::TogglePause
             | Command::ShowShortcuts
             | Command::ToggleOverview
+            | Command::ToggleWorkspaces
             | Command::OpenConfig
             | Command::OpenLog
             | Command::ReloadConfig

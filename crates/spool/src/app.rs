@@ -13,9 +13,13 @@ use spool_core::{
 };
 
 use crate::config_file;
+use crate::hints::{self, Hints};
 use crate::minimap::{self, MapMode, Minimap, Rgb};
+use crate::scene::{Scene, Slot};
+use crate::sheet::{Outcome as SheetOutcome, Sheet};
 use crate::switcher::{Entry, Outcome, Switcher};
-use crate::ui::{self, Anchor, FOCUS_BORDER_WIDTH, FocusBorder, Overlay, Tray};
+use crate::ui::{self, Anchor, FOCUS_BORDER_WIDTH, FocusBorder, Overlay, Run, Shortcuts, Tray};
+use crate::workspaces;
 
 /// How long the map stays up after moving around.
 const GLANCE_FOR: Duration = Duration::from_millis(1200);
@@ -53,6 +57,9 @@ pub enum Input {
     Pick(WindowId),
     /// The config file (or its folder) changed on disk.
     ConfigTouched,
+    /// The modifier keys held now; sent only while [`Backend::watch_modifiers`]
+    /// is on.
+    Modifiers(Modifiers),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -81,10 +88,17 @@ pub trait Backend: Platform {
     /// Shows (or replaces) the text overlay.
     fn show_overlay(&mut self, overlay: &Overlay);
     fn hide_overlay(&mut self);
-    /// Shows (or redraws) the overview. When pinned, a click on a tile arrives
-    /// as [`Input::Pick`]; [`Minimap::hit`] finds its window.
-    fn show_map(&mut self, map: &Minimap);
-    fn hide_map(&mut self);
+    /// Shows (or redraws) a panel in its slot. When the scene takes clicks, a
+    /// click on one of its targets arrives as [`Input::Pick`]; [`Scene::hit`]
+    /// finds its window.
+    fn show_scene(&mut self, slot: Slot, scene: &Scene);
+    fn hide_scene(&mut self, slot: Slot);
+    /// Starts or stops sending [`Input::Modifiers`] whenever the held
+    /// modifier keys change. Only while the hint bar is wanted: watching the
+    /// keyboard costs a little on every key press. `Err` says why it can't.
+    fn watch_modifiers(&mut self, _on: bool) -> Result<(), &'static str> {
+        Err("not supported here yet")
+    }
     /// Draws the border around the active window where it is now, or takes
     /// it away (`None`). Called only when it changes.
     fn set_focus_border(&mut self, _border: Option<FocusBorder>) {}
@@ -134,9 +148,16 @@ pub struct Setup {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Showing {
-    Shortcuts,
     Notice,
     Switcher,
+}
+
+/// The panel in [`Slot::Panel`].
+#[derive(Clone, Debug)]
+enum Panel {
+    /// The shortcut sheet, or its command search while typing.
+    Sheet(Sheet),
+    Workspaces,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -152,6 +173,7 @@ struct Problems {
     config: Option<String>,
     shortcuts: Vec<String>,
     scroll: Option<String>,
+    hints: Option<String>,
 }
 
 impl Problems {
@@ -160,6 +182,7 @@ impl Problems {
             .iter()
             .chain(&self.shortcuts)
             .chain(&self.scroll)
+            .chain(&self.hints)
             .cloned()
             .collect()
     }
@@ -181,6 +204,11 @@ pub struct App<B: Backend> {
     /// The overview: how it's up, until when, and what was last drawn.
     map: Option<(MapMode, Instant)>,
     drawn_map: Option<Minimap>,
+    /// The sheet or the workspaces overview, until when, and what was drawn.
+    panel: Option<(Panel, Instant)>,
+    drawn_panel: Option<Scene>,
+    hints: Hints,
+    drawn_hints: Option<Scene>,
     drawn_border: Option<FocusBorder>,
     /// Keys held beyond the bindings while a panel needs them: Esc to close
     /// one, or the typing keys while the switcher is open.
@@ -270,6 +298,10 @@ impl<B: Backend> App<B> {
             overlay: None,
             map: None,
             drawn_map: None,
+            panel: None,
+            drawn_panel: None,
+            hints: Hints::Idle,
+            drawn_hints: None,
             drawn_border: None,
             held: Vec::new(),
             switcher: None,
@@ -293,9 +325,8 @@ impl<B: Backend> App<B> {
             let status = app.engine.status();
             tracing::info!(windows = status.windows, "spool is tiling");
             if app.first_run == FirstRun::Yes {
-                let config = app.engine.config();
-                let text = ui::welcome_text(config);
-                app.show(Showing::Shortcuts, text, Anchor::Center, now + WELCOME_FOR);
+                let sheet = Sheet::new(Shortcuts::new(app.engine.config()), true);
+                app.open_panel(Panel::Sheet(sheet), now + WELCOME_FOR);
             }
             app.after_pass(now, false);
             Flow::Continue
@@ -334,6 +365,8 @@ impl<B: Backend> App<B> {
             self.engine.next_wakeup(),
             self.overlay.map(|(_, until)| until),
             self.map.map(|(_, until)| until),
+            self.panel.as_ref().map(|(_, until)| *until),
+            self.hints.wakeup(),
             self.session.save_at,
             self.reload_at,
         ]
@@ -360,7 +393,9 @@ impl<B: Backend> App<B> {
         self.save_session();
         if self.health == Health::Fine {
             self.backend.hide_overlay();
-            self.backend.hide_map();
+            Slot::ALL
+                .into_iter()
+                .for_each(|slot| self.backend.hide_scene(slot));
             self.backend.set_focus_border(None);
             self.engine.restore(&mut self.backend);
         }
@@ -370,6 +405,9 @@ impl<B: Backend> App<B> {
     fn handle_burst(&mut self, inputs: Vec<Input>, now: Instant) -> Flow {
         let mut moved = false;
         for input in coalesce(inputs) {
+            if let Input::Hotkey(_) = input {
+                self.hints = self.hints.key();
+            }
             let command = match input {
                 Input::Event(event) => {
                     moved |= matches!(event, Event::Scroll { .. });
@@ -378,6 +416,17 @@ impl<B: Backend> App<B> {
                 }
                 Input::Hotkey(combo) if self.switcher.is_some() && combo.modifiers.is_empty() => {
                     self.switcher_key(combo.key, now);
+                    continue;
+                }
+                Input::Hotkey(combo) if self.panel.is_some() && combo.modifiers.is_empty() => {
+                    if let Flow::Quit = self.panel_key(combo.key, now, &mut moved) {
+                        return Flow::Quit;
+                    }
+                    continue;
+                }
+                Input::Modifiers(held) => {
+                    let common = Shortcuts::common(self.engine.config());
+                    self.hints = self.hints.modifiers(held, common, now);
                     continue;
                 }
                 Input::Hotkey(combo) => match self.engine.config().bindings.get(&combo) {
@@ -399,6 +448,9 @@ impl<B: Backend> App<B> {
                     self.engine
                         .handle(&mut self.backend, Event::FocusWindow(window), now);
                     self.map = None;
+                    if matches!(self.panel, Some((Panel::Workspaces, _))) {
+                        self.panel = None;
+                    }
                     continue;
                 }
                 Input::ConfigTouched => {
@@ -407,44 +459,8 @@ impl<B: Backend> App<B> {
                     continue;
                 }
             };
-            match command {
-                Command::Quit => return Flow::Quit,
-                Command::ReloadConfig => self.reload_config(),
-                Command::ShowShortcuts => self.toggle_shortcuts(now),
-                Command::Switcher => self.toggle_switcher(now),
-                Command::ToggleOverview => {
-                    self.map = match self.map {
-                        Some((MapMode::Pinned, _)) => None,
-                        _ => Some((MapMode::Pinned, now + PINNED_FOR)),
-                    };
-                }
-                Command::OpenConfig => self.open_config(),
-                Command::OpenLog => self.open_log(),
-                Command::TogglePause => {
-                    self.engine
-                        .handle(&mut self.backend, Event::Command(command), now);
-                    let text = if self.engine.status().paused {
-                        "Tiling paused: windows stay where you put them"
-                    } else {
-                        "Tiling resumed"
-                    };
-                    self.show(
-                        Showing::Notice,
-                        text.to_owned(),
-                        Anchor::Bottom,
-                        now + NOTICE_FOR,
-                    );
-                }
-                command => {
-                    moved |= shows_map(command);
-                    self.engine
-                        .handle(&mut self.backend, Event::Command(command), now);
-                    if is_workspace_command(command) {
-                        let (n, of) = self.engine.status().workspace;
-                        let text = format!("Workspace {n} of {of}");
-                        self.show(Showing::Notice, text, Anchor::Bottom, now + NOTICE_FOR);
-                    }
-                }
+            if let Flow::Quit = self.run(command, now, &mut moved) {
+                return Flow::Quit;
             }
         }
         if self.engine.next_wakeup().is_some_and(|t| t <= now) {
@@ -456,6 +472,52 @@ impl<B: Backend> App<B> {
         }
         self.engine.flush(&mut self.backend, now);
         self.after_pass(now, moved);
+        Flow::Continue
+    }
+
+    /// Runs a command from a key, the menu or the command search.
+    fn run(&mut self, command: Command, now: Instant, moved: &mut bool) -> Flow {
+        match command {
+            Command::Quit => return Flow::Quit,
+            Command::ReloadConfig => self.reload_config(),
+            Command::ShowShortcuts => self.toggle_shortcuts(now),
+            Command::ToggleWorkspaces => self.toggle_workspaces(now),
+            Command::Switcher => self.toggle_switcher(now),
+            Command::ToggleOverview => {
+                self.map = match self.map {
+                    Some((MapMode::Pinned, _)) => None,
+                    _ => Some((MapMode::Pinned, now + PINNED_FOR)),
+                };
+            }
+            Command::OpenConfig => self.open_config(),
+            Command::OpenLog => self.open_log(),
+            Command::TogglePause => {
+                self.engine
+                    .handle(&mut self.backend, Event::Command(command), now);
+                let text = if self.engine.status().paused {
+                    "Tiling paused: windows stay where you put them"
+                } else {
+                    "Tiling resumed"
+                };
+                self.show(
+                    Showing::Notice,
+                    text.to_owned(),
+                    Anchor::Bottom,
+                    now + NOTICE_FOR,
+                );
+            }
+            command => {
+                *moved |= shows_map(command);
+                self.engine
+                    .handle(&mut self.backend, Event::Command(command), now);
+                let watching = matches!(self.panel, Some((Panel::Workspaces, _)));
+                if is_workspace_command(command) && !watching {
+                    let (n, of) = self.engine.status().workspace;
+                    let text = format!("Workspace {n} of {of}");
+                    self.show(Showing::Notice, text, Anchor::Bottom, now + NOTICE_FOR);
+                }
+            }
+        }
         Flow::Continue
     }
 
@@ -493,16 +555,23 @@ impl<B: Backend> App<B> {
                 );
             }
         }
-        let busy = matches!(
-            self.overlay,
-            Some((Showing::Shortcuts | Showing::Notice | Showing::Switcher, _))
-        );
+        let busy = self.panel.is_some()
+            || matches!(self.overlay, Some((Showing::Notice | Showing::Switcher, _)));
         let pinned = matches!(self.map, Some((MapMode::Pinned, _)));
         let glance = moved && !busy && !pinned && self.engine.config().show_position;
-        if glance && status.column.is_some_and(|(_, n)| n > 1) {
+        // Worth showing once there's more than one window to be among, in
+        // columns or stacked in one.
+        let several = || {
+            self.engine
+                .overview()
+                .is_some_and(|o| o.columns.iter().map(|c| c.windows.len()).sum::<usize>() > 1)
+        };
+        if glance && several() {
             self.map = Some((MapMode::Glance, now + GLANCE_FOR));
         }
         self.draw_map(now);
+        self.draw_panel(now);
+        self.draw_hints(now);
         self.draw_focus_border();
         self.sync_held_keys();
         let tray = Tray::new(&status, &self.problems.all());
@@ -532,12 +601,8 @@ impl<B: Backend> App<B> {
         }
     }
 
-    /// Esc: closes the shortcut list (or welcome) and the pinned overview.
+    /// Esc with no panel open: closes the pinned overview.
     fn dismiss(&mut self) {
-        if matches!(self.overlay, Some((Showing::Shortcuts, _))) {
-            self.overlay = None;
-            self.backend.hide_overlay();
-        }
         if matches!(self.map, Some((MapMode::Pinned, _))) {
             self.map = None;
         }
@@ -548,19 +613,19 @@ impl<B: Backend> App<B> {
     /// after moving don't count: they vanish on their own, and taking Esc for
     /// that moment would eat a keypress meant for the app.
     fn sync_held_keys(&mut self) {
-        let closable = matches!(self.overlay, Some((Showing::Shortcuts, _)))
-            || matches!(self.map, Some((MapMode::Pinned, _)));
-        let mut wanted: Vec<KeyCombo> = if self.switcher.is_some() {
-            Switcher::keys()
-                .map(|key| KeyCombo {
-                    key,
-                    modifiers: Modifiers::empty(),
-                })
-                .collect()
-        } else if closable {
-            vec![ESCAPE]
-        } else {
-            Vec::new()
+        let plain = |key| KeyCombo {
+            key,
+            modifiers: Modifiers::empty(),
+        };
+        let mut wanted: Vec<KeyCombo> = match &self.panel {
+            _ if self.switcher.is_some() => Switcher::keys().map(plain).collect(),
+            Some((Panel::Sheet(_), _)) => Switcher::keys().map(plain).collect(),
+            Some((Panel::Workspaces, _)) => [Key::Up, Key::Down, Key::Return, Key::Escape]
+                .into_iter()
+                .map(plain)
+                .collect(),
+            None if matches!(self.map, Some((MapMode::Pinned, _))) => vec![ESCAPE],
+            None => Vec::new(),
         };
         let config = self.engine.config();
         wanted.retain(|c| {
@@ -651,8 +716,8 @@ impl<B: Backend> App<B> {
             return;
         }
         match &map {
-            Some(map) => self.backend.show_map(map),
-            None => self.backend.hide_map(),
+            Some(map) => self.backend.show_scene(Slot::Map, &map.scene()),
+            None => self.backend.hide_scene(Slot::Map),
         }
         self.drawn_map = map;
     }
@@ -694,20 +759,106 @@ impl<B: Backend> App<B> {
     }
 
     fn toggle_shortcuts(&mut self, now: Instant) {
-        if matches!(self.overlay, Some((Showing::Shortcuts, _))) {
+        if matches!(self.panel, Some((Panel::Sheet(_), _))) {
+            self.panel = None;
+        } else {
+            let sheet = Sheet::new(Shortcuts::new(self.engine.config()), false);
+            self.open_panel(Panel::Sheet(sheet), now + SHORTCUTS_FOR);
+        }
+    }
+
+    fn toggle_workspaces(&mut self, now: Instant) {
+        if matches!(self.panel, Some((Panel::Workspaces, _))) {
+            self.panel = None;
+        } else {
+            self.open_panel(Panel::Workspaces, now + PINNED_FOR);
+        }
+    }
+
+    /// One panel at a time, and none with the switcher: each holds the keys.
+    fn open_panel(&mut self, panel: Panel, until: Instant) {
+        if self.switcher.take().is_some() {
             self.overlay = None;
             self.backend.hide_overlay();
-        } else {
-            let config = self.engine.config();
-            let list = ui::shortcuts_text(config);
-            let text = format!("{list}\n\nEsc closes this.");
-            self.show(
-                Showing::Shortcuts,
-                text,
-                Anchor::Center,
-                now + SHORTCUTS_FOR,
-            );
         }
+        self.map = None;
+        self.panel = Some((panel, until));
+    }
+
+    /// A key while the sheet or the workspaces overview is open.
+    fn panel_key(&mut self, key: Key, now: Instant, moved: &mut bool) -> Flow {
+        let Some((panel, until)) = &mut self.panel else {
+            return Flow::Continue;
+        };
+        // Using it keeps it up.
+        *until = (*until).max(now + SHORTCUTS_FOR);
+        match panel {
+            Panel::Sheet(sheet) => match sheet.key(key) {
+                SheetOutcome::Changed | SheetOutcome::Ignored => {}
+                SheetOutcome::Close => self.panel = None,
+                SheetOutcome::Run(run) => {
+                    self.panel = None;
+                    match run {
+                        Run::Command(command) => return self.run(command, now, moved),
+                        Run::App(app) => self.app_key(app, AppKey::Jump, now),
+                    }
+                }
+            },
+            Panel::Workspaces => match key {
+                Key::Up => return self.run(Command::FocusWorkspaceUp, now, moved),
+                Key::Down => return self.run(Command::FocusWorkspaceDown, now, moved),
+                _ => self.panel = None,
+            },
+        }
+        Flow::Continue
+    }
+
+    /// Brings the sheet or the workspaces overview in line, or takes it down.
+    fn draw_panel(&mut self, now: Instant) {
+        if self.panel.as_ref().is_some_and(|(_, until)| *until <= now) {
+            self.panel = None;
+        }
+        let scale = self.backend.ui_scale();
+        let screen = self.screen();
+        let scene = match &self.panel {
+            Some((Panel::Sheet(sheet), _)) => Some(sheet.scene(screen, scale)),
+            Some((Panel::Workspaces, _)) => self.engine.workspaces().map(|all| {
+                let backend = &mut self.backend;
+                workspaces::scene(&all, |id| backend.window_title(id), scale)
+            }),
+            None => None,
+        };
+        if scene.is_none() {
+            self.panel = None;
+        }
+        if scene == self.drawn_panel {
+            return;
+        }
+        match &scene {
+            Some(scene) => self.backend.show_scene(Slot::Panel, scene),
+            None => self.backend.hide_scene(Slot::Panel),
+        }
+        self.drawn_panel = scene;
+    }
+
+    /// Shows the hint bar once the modifiers have been held long enough.
+    fn draw_hints(&mut self, now: Instant) {
+        self.hints = self.hints.tick(now);
+        let wanted = self.engine.config().key_hints && self.hints == Hints::Shown;
+        let scene = if wanted && self.panel.is_none() {
+            let (screen, scale) = (self.screen(), self.backend.ui_scale());
+            hints::scene(&Shortcuts::new(self.engine.config()), screen, scale)
+        } else {
+            None
+        };
+        if scene == self.drawn_hints {
+            return;
+        }
+        match &scene {
+            Some(scene) => self.backend.show_scene(Slot::Hints, scene),
+            None => self.backend.hide_scene(Slot::Hints),
+        }
+        self.drawn_hints = scene;
     }
 
     fn open_config(&mut self) {
@@ -782,6 +933,18 @@ impl<B: Backend> App<B> {
             .collect();
         refused.sort();
         self.problems.shortcuts = refused;
+        let hints = config.key_hints;
+        self.problems.hints = match self.backend.watch_modifiers(hints) {
+            Ok(()) => None,
+            Err(why) if hints => {
+                tracing::warn!("key hints: {why}");
+                Some(format!("key hints can't work: {why}"))
+            }
+            Err(_) => None,
+        };
+        if !hints {
+            self.hints = Hints::Idle;
+        }
         self.problems.scroll = match self.backend.set_scroll_modifiers(scroll) {
             Ok(()) => None,
             Err(e @ ScrollUnavailable::NotSupported(_)) => {
@@ -813,12 +976,18 @@ fn shows_map(command: Command) -> bool {
         command,
         Command::FocusLeft
             | Command::FocusRight
+            | Command::FocusUp
+            | Command::FocusDown
             | Command::FocusFirst
             | Command::FocusLast
             | Command::FocusColumn(_)
             | Command::FocusPrevious
             | Command::MoveLeft
             | Command::MoveRight
+            | Command::MoveUp
+            | Command::MoveDown
+            | Command::ConsumeIntoLeft
+            | Command::Expel
             | Command::MoveToNextDisplay
     )
 }
@@ -964,6 +1133,8 @@ mod tests {
         keys: Vec<KeyCombo>,
         /// Apps asked to come forward.
         opened: Vec<String>,
+        /// The panels up now.
+        shown: std::collections::HashSet<Slot>,
     }
 
     impl Platform for Screen {
@@ -1019,8 +1190,12 @@ mod tests {
         }
         fn show_overlay(&mut self, _overlay: &Overlay) {}
         fn hide_overlay(&mut self) {}
-        fn show_map(&mut self, _map: &Minimap) {}
-        fn hide_map(&mut self) {}
+        fn show_scene(&mut self, slot: Slot, _scene: &Scene) {
+            self.shown.insert(slot);
+        }
+        fn hide_scene(&mut self, slot: Slot) {
+            self.shown.remove(&slot);
+        }
         fn set_tray(&mut self, _tray: &Tray) {}
         fn open_app(&mut self, app: &str) -> bool {
             self.opened.push(app.to_owned());
@@ -1034,6 +1209,7 @@ mod tests {
             frames: vec![(1, Rect::new(999.0, 799.0, 500.0, 400.0))],
             keys: Vec::new(),
             opened: Vec::new(),
+            shown: std::collections::HashSet::new(),
         };
         let setup = Setup {
             config: Config::default(),
@@ -1060,6 +1236,7 @@ mod tests {
             frames: Vec::new(),
             keys: Vec::new(),
             opened: Vec::new(),
+            shown: std::collections::HashSet::new(),
         };
         let setup = Setup {
             config: Config::default(),
@@ -1077,8 +1254,10 @@ mod tests {
 
         app.handle(vec![Input::Command(Command::ShowShortcuts)], now);
         assert!(holds_escape(&mut app));
+        assert!(app.backend_mut().shown.contains(&Slot::Panel));
         app.handle(vec![Input::Hotkey(ESCAPE)], now);
-        assert_eq!(app.overlay, None, "Esc closed the list");
+        assert!(app.panel.is_none(), "Esc closed the list");
+        assert!(!app.backend_mut().shown.contains(&Slot::Panel));
         assert!(!holds_escape(&mut app), "and gave Esc back");
         // The other shortcuts survive the rebinding.
         assert!(app.backend_mut().keys.len() > 20);
@@ -1090,6 +1269,7 @@ mod tests {
             frames: Vec::new(),
             keys: Vec::new(),
             opened: Vec::new(),
+            shown: std::collections::HashSet::new(),
         };
         let setup = Setup {
             config: Config::default(),
@@ -1131,6 +1311,125 @@ mod tests {
         assert!(app.switcher.is_none() && !holds(&mut app, plain_s));
     }
 
+    /// An app on the test screen with `config`, and two windows in view.
+    fn app_with(config: &str) -> App<Screen> {
+        let screen = Screen {
+            frames: vec![
+                (1, Rect::new(100.0, 100.0, 400.0, 300.0)),
+                (2, Rect::new(520.0, 100.0, 400.0, 300.0)),
+            ],
+            keys: Vec::new(),
+            opened: Vec::new(),
+            shown: std::collections::HashSet::new(),
+        };
+        let setup = Setup {
+            config: Config::parse(config).unwrap_or_else(|e| unreachable!("valid config: {e}")),
+            config_path: None,
+            config_problem: None,
+            first_run: FirstRun::No,
+            session_path: None,
+            log_path: None,
+        };
+        App::new(screen, setup)
+    }
+
+    fn plain(key: Key) -> Input {
+        Input::Hotkey(KeyCombo {
+            key,
+            modifiers: Modifiers::empty(),
+        })
+    }
+
+    #[test]
+    fn typing_in_the_shortcut_sheet_finds_a_command_and_enter_runs_it() {
+        let mut app = app_with("");
+        let now = Instant::now();
+        app.start(now);
+        app.handle(vec![Input::Command(Command::ShowShortcuts)], now);
+        let typed: Vec<Input> = [Key::P, Key::A, Key::U, Key::S, Key::E]
+            .into_iter()
+            .map(plain)
+            .collect();
+        app.handle(typed, now);
+        assert!(!app.engine.status().paused);
+        app.handle(vec![plain(Key::Return)], now);
+        assert!(app.engine.status().paused, "Enter ran pause");
+        assert!(app.panel.is_none(), "and closed the sheet");
+        let s = KeyCombo {
+            key: Key::S,
+            modifiers: Modifiers::empty(),
+        };
+        assert!(
+            !app.backend_mut().keys.contains(&s),
+            "typing went back to the apps"
+        );
+    }
+
+    #[test]
+    fn the_workspaces_overview_switches_with_the_arrows_and_lets_them_go() {
+        let mut app = app_with("");
+        let now = Instant::now();
+        app.start(now);
+        let down = KeyCombo {
+            key: Key::Down,
+            modifiers: Modifiers::empty(),
+        };
+        app.handle(vec![Input::Command(Command::ToggleWorkspaces)], now);
+        assert!(app.backend_mut().shown.contains(&Slot::Panel));
+        assert!(app.backend_mut().keys.contains(&down));
+        app.handle(vec![plain(Key::Down)], now);
+        assert_eq!(app.engine.status().workspace, (2, 2), "↓ went to a new one");
+        assert!(app.panel.is_some(), "and the overview stays up");
+        app.handle(vec![plain(Key::Up)], now);
+        assert_eq!(app.engine.status().workspace, (1, 1));
+        app.handle(vec![plain(Key::Escape)], now);
+        assert!(app.panel.is_none() && !app.backend_mut().keys.contains(&down));
+    }
+
+    #[test]
+    fn moving_up_or_down_flashes_the_position_pill_too() {
+        let mut app = app_with("");
+        let now = Instant::now();
+        app.start(now);
+        assert!(!app.backend_mut().shown.contains(&Slot::Map));
+        app.handle(vec![Input::Command(Command::FocusDown)], now);
+        assert!(app.backend_mut().shown.contains(&Slot::Map));
+        app.handle(Vec::new(), now + GLANCE_FOR);
+        assert!(!app.backend_mut().shown.contains(&Slot::Map), "and it goes");
+    }
+
+    #[test]
+    fn the_hint_bar_shows_only_when_asked_for_and_the_modifiers_are_held_alone() {
+        let held = Modifiers::CTRL | Modifiers::ALT;
+        let now = Instant::now();
+        let mut off = app_with("");
+        off.start(now);
+        off.handle(vec![Input::Modifiers(held)], now);
+        off.handle(Vec::new(), now + hints::HOLD_FOR);
+        assert!(
+            !off.backend_mut().shown.contains(&Slot::Hints),
+            "off by default"
+        );
+
+        let mut on = app_with("key-hints = true");
+        on.start(now);
+        on.handle(vec![Input::Modifiers(held)], now);
+        assert!(
+            !on.backend_mut().shown.contains(&Slot::Hints),
+            "not at once"
+        );
+        on.handle(Vec::new(), now + hints::HOLD_FOR);
+        assert!(on.backend_mut().shown.contains(&Slot::Hints));
+        on.handle(
+            vec![Input::Modifiers(Modifiers::empty())],
+            now + hints::HOLD_FOR,
+        );
+        assert!(
+            !on.backend_mut().shown.contains(&Slot::Hints),
+            "gone when let go"
+        );
+    }
+
     #[test]
     fn a_saved_config_reloads_once_it_settles_and_only_when_it_changed() {
         let dir = std::env::temp_dir().join(format!("spool-reload-{}", std::process::id()));
@@ -1141,6 +1440,7 @@ mod tests {
             frames: Vec::new(),
             keys: Vec::new(),
             opened: Vec::new(),
+            shown: std::collections::HashSet::new(),
         };
         let setup = Setup {
             config: Config::default(),
@@ -1181,6 +1481,7 @@ mod tests {
             frames: Vec::new(),
             keys: Vec::new(),
             opened: Vec::new(),
+            shown: std::collections::HashSet::new(),
         };
         let config = Config::parse("[apps.\"com.mitchellh.ghostty\"]\nkey = \"ctrl+alt+g\"\n")
             .unwrap_or_else(|e| unreachable!("valid config: {e}"));
@@ -1221,6 +1522,7 @@ mod tests {
             ],
             keys: Vec::new(),
             opened: Vec::new(),
+            shown: std::collections::HashSet::new(),
         };
         assert_eq!(rescue(&mut screen), 1);
         assert_eq!(screen.frames[0].1, Rect::new(500.0, 400.0, 500.0, 400.0));

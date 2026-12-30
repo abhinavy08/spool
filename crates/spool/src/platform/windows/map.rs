@@ -1,11 +1,12 @@
-//! The overview window: a layered, topmost tool window that never activates.
-//! It ignores the mouse while glancing (`WS_EX_TRANSPARENT`) and takes clicks
-//! when pinned; a click is posted to the main thread as [`WM_SPOOL_MAP_CLICK`].
+//! Spool's panels (overview, shortcut sheet, hint bar...): each a layered,
+//! topmost tool window that never activates. One that takes no clicks ignores
+//! the mouse (`WS_EX_TRANSPARENT`); in one that does, a click is posted to the
+//! main thread as [`WM_SPOOL_MAP_CLICK`], with the panel's slot in `wParam`.
 //!
-//! The window procedure paints from the [`Minimap`] the window owns: its
-//! `GWLP_USERDATA` points at a `RefCell` boxed in [`MapWindow`], which outlives
-//! the window (Drop destroys the window first). Everything runs on the one UI
-//! thread, so the cell is never borrowed twice at once.
+//! The window procedure paints from the [`Scene`] the window owns: its
+//! `GWLP_USERDATA` points at the [`Painted`] boxed in [`SceneWindow`], which
+//! outlives the window (Drop destroys the window first). Everything runs on
+//! the one UI thread, so the cell is never borrowed twice at once.
 //!
 //! `unsafe` here is Win32 FFI with plain values and pointers to locals.
 
@@ -18,11 +19,11 @@ use windows::Win32::Graphics::Dwm::{
 };
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateFontW, CreatePen, CreateSolidBrush,
-    DEFAULT_CHARSET, DRAW_TEXT_FORMAT, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT,
-    DT_SINGLELINE, DT_VCENTER, DeleteObject, DrawTextW, EndPaint, FONT_WEIGHT, FW_NORMAL,
-    FW_SEMIBOLD, FillRect, GetStockObject, HDC, HFONT, InvalidateRect, NULL_PEN,
-    OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, RoundRect, SelectObject, SetBkMode, SetTextColor,
-    TRANSPARENT,
+    DEFAULT_CHARSET, DRAW_TEXT_FORMAT, DT_CALCRECT, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT,
+    DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, DeleteObject, DrawTextW,
+    EndPaint, FONT_WEIGHT, FW_MEDIUM, FW_NORMAL, FW_SEMIBOLD, FillRect, GetStockObject, HDC, HFONT,
+    InvalidateRect, NULL_PEN, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, RoundRect, SelectObject,
+    SetBkMode, SetTextColor, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
@@ -30,9 +31,8 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::w;
 
 use super::{WM_SPOOL_MAP_CLICK, px};
-use crate::minimap::{
-    Align, BACKDROP, HINT, MapMode, Minimap, Rgb, Rgba, TEXT, TITLE_ALPHA, Tone, ViewMark,
-};
+use crate::minimap::{Align, BACKDROP, Rgb};
+use crate::scene::{Clicks, Item, Lines, Scene, Slot, Text, Weight};
 
 fn colorref(Rgb(r, g, b): Rgb) -> COLORREF {
     COLORREF(u32::from(r) | (u32::from(g) << 8) | (u32::from(b) << 16))
@@ -47,15 +47,24 @@ fn win_rect(r: spool_core::Rect) -> RECT {
     }
 }
 
-pub struct MapWindow {
-    hwnd: Option<HWND>,
-    /// What the window paints; boxed so its address is stable for the window.
-    map: Box<RefCell<Option<Minimap>>>,
+/// What a panel's window paints, and which panel it is.
+struct Painted {
+    slot: Slot,
+    scene: RefCell<Option<Scene>>,
 }
 
-impl MapWindow {
-    pub fn new() -> MapWindow {
-        let map: Box<RefCell<Option<Minimap>>> = Box::new(RefCell::new(None));
+pub struct SceneWindow {
+    hwnd: Option<HWND>,
+    /// Boxed so its address is stable for the window.
+    painted: Box<Painted>,
+}
+
+impl SceneWindow {
+    pub fn new(slot: Slot) -> SceneWindow {
+        let painted = Box::new(Painted {
+            slot,
+            scene: RefCell::new(None),
+        });
         // SAFETY: a class with a static name and our window procedure, then a
         // popup of it, destroyed in Drop before `map` is freed.
         let hwnd = unsafe {
@@ -95,27 +104,27 @@ impl MapWindow {
                 );
                 // The slot holds an integer: expose the pointer's provenance so
                 // the window procedure can turn it back into a pointer.
-                let cell: *const RefCell<Option<Minimap>> = &raw const *map;
+                let cell: *const Painted = &raw const *painted;
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, cell.expose_provenance().cast_signed());
             }
             hwnd
         };
-        MapWindow { hwnd, map }
+        SceneWindow { hwnd, painted }
     }
 
-    pub fn show(&self, map: &Minimap) {
+    pub fn show(&self, scene: &Scene) {
         let Some(hwnd) = self.hwnd else { return };
-        if let Ok(mut slot) = self.map.try_borrow_mut() {
-            *slot = Some(map.clone());
+        if let Ok(mut slot) = self.painted.scene.try_borrow_mut() {
+            *slot = Some(scene.clone());
         }
-        let f = win_rect(map.frame);
+        let f = win_rect(scene.frame);
         // SAFETY: plain calls on our own window.
         unsafe {
             let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
             let transparent = isize::try_from(WS_EX_TRANSPARENT.0).unwrap_or(0);
-            let ex = match map.mode {
-                MapMode::Glance => ex | transparent,
-                MapMode::Pinned => ex & !transparent,
+            let ex = match scene.clicks {
+                Clicks::Pass => ex | transparent,
+                Clicks::Take => ex & !transparent,
             };
             SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex);
             _ = SetWindowPos(
@@ -139,12 +148,25 @@ impl MapWindow {
     }
 }
 
-impl Drop for MapWindow {
+impl Drop for SceneWindow {
     fn drop(&mut self) {
         if let Some(hwnd) = self.hwnd {
-            // SAFETY: created by us on this thread; afterwards nothing reads `map`.
+            // SAFETY: created by us on this thread; afterwards nothing reads `painted`.
             unsafe { _ = DestroyWindow(hwnd) };
         }
+    }
+}
+
+/// The [`Painted`] behind one of our windows.
+///
+/// # Safety
+/// `hwnd` is a window [`SceneWindow`] made: its GWLP_USERDATA is 0 or the
+/// box it keeps alive for as long as the window exists.
+unsafe fn painted<'a>(hwnd: HWND) -> Option<&'a Painted> {
+    // SAFETY: as the caller promises.
+    unsafe {
+        let slot = GetWindowLongPtrW(hwnd, GWLP_USERDATA).cast_unsigned();
+        std::ptr::with_exposed_provenance::<Painted>(slot).as_ref()
     }
 }
 
@@ -156,30 +178,23 @@ unsafe extern "system" fn map_wndproc(
 ) -> LRESULT {
     match msg {
         WM_PAINT => {
-            // SAFETY: GWLP_USERDATA is 0 or the cell `MapWindow` keeps alive
-            // for as long as this window exists.
-            let cell = unsafe {
-                let slot = GetWindowLongPtrW(hwnd, GWLP_USERDATA).cast_unsigned();
-                std::ptr::with_exposed_provenance::<RefCell<Option<Minimap>>>(slot).as_ref()
-            };
+            // SAFETY: only our windows use this procedure.
+            let painted = unsafe { painted(hwnd) };
+            let scene = painted.and_then(|p| p.scene.try_borrow().ok());
             // SAFETY: the standard paint sequence on our own window.
-            unsafe {
-                paint(
-                    hwnd,
-                    cell.and_then(|c| c.try_borrow().ok())
-                        .as_deref()
-                        .and_then(Option::as_ref),
-                )
-            };
+            unsafe { paint(hwnd, scene.as_deref().and_then(Option::as_ref)) };
             LRESULT(0)
         }
         // Clicking must not take focus from the app being used.
         WM_MOUSEACTIVATE => LRESULT(isize::try_from(MA_NOACTIVATE).unwrap_or(3)),
         WM_LBUTTONDOWN => {
             // Passed on as is: the main loop decodes the client coordinates.
-            // SAFETY: posting to our own thread.
+            // SAFETY: only our windows use this procedure; posting to our own thread.
             unsafe {
-                _ = PostThreadMessageW(GetCurrentThreadId(), WM_SPOOL_MAP_CLICK, WPARAM(0), lparam)
+                if let Some(painted) = painted(hwnd) {
+                    let slot = WPARAM(painted.slot.index());
+                    _ = PostThreadMessageW(GetCurrentThreadId(), WM_SPOOL_MAP_CLICK, slot, lparam);
+                }
             };
             LRESULT(0)
         }
@@ -240,33 +255,61 @@ unsafe fn round_rect(
     }
 }
 
-/// One line of text in `area`, centred vertically, cut short with an ellipsis.
+/// Text in its area, cut short with an ellipsis; one line centred
+/// vertically, or up to two wrapped lines centred as a block.
 ///
 /// # Safety
 /// `dc` is a live device context.
-unsafe fn line(dc: HDC, text: &str, area: spool_core::Rect, font: HFONT, color: Rgb, align: Align) {
-    let align: DRAW_TEXT_FORMAT = match align {
+unsafe fn text(dc: HDC, text: &Text) {
+    let align: DRAW_TEXT_FORMAT = match text.align {
         Align::Left => DT_LEFT,
         Align::Center => DT_CENTER,
         Align::Right => DT_RIGHT,
     };
-    let mut area = win_rect(area);
-    let mut text: Vec<u16> = text.encode_utf16().collect();
-    // SAFETY: the font is selected out again before returning.
+    let weight = match text.weight {
+        Weight::Regular => FW_NORMAL,
+        Weight::Medium => FW_MEDIUM,
+        Weight::Semibold => FW_SEMIBOLD,
+    };
+    // Sizes are already scaled.
+    let font = font(1.0, text.size * 1.08, weight);
+    let mut area = win_rect(text.rect);
+    let mut chars: Vec<u16> = text.text.encode_utf16().collect();
+    let format = align | DT_END_ELLIPSIS | DT_NOPREFIX;
+    // SAFETY: the font is selected out again and deleted before returning.
     unsafe {
         let old = SelectObject(dc, font.into());
-        SetTextColor(dc, colorref(color));
-        DrawTextW(
-            dc,
-            &mut text,
-            &mut area,
-            align | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
-        );
+        SetTextColor(dc, colorref(text.color.flat));
+        match text.lines {
+            Lines::One => {
+                DrawTextW(
+                    dc,
+                    &mut chars,
+                    &mut area,
+                    format | DT_VCENTER | DT_SINGLELINE,
+                );
+            }
+            Lines::Two => {
+                let mut measured = area;
+                DrawTextW(
+                    dc,
+                    &mut chars,
+                    &mut measured,
+                    format | DT_WORDBREAK | DT_CALCRECT,
+                );
+                let line = px(text.size * 1.3);
+                let height = (measured.bottom - measured.top).min(2 * line);
+                area.top += ((area.bottom - area.top) - height).max(0) / 2;
+                area.bottom = area.top + height;
+                DrawTextW(dc, &mut chars, &mut area, format | DT_WORDBREAK);
+            }
+        }
         SelectObject(dc, old);
+        _ = DeleteObject(font.into());
     }
 }
 
-unsafe fn paint(hwnd: HWND, map: Option<&Minimap>) {
+unsafe fn paint(hwnd: HWND, scene: Option<&Scene>) {
     // SAFETY: Begin/EndPaint bracket the drawing; every GDI object we create is
     // selected out again and deleted.
     unsafe {
@@ -277,75 +320,38 @@ unsafe fn paint(hwnd: HWND, map: Option<&Minimap>) {
         let background = CreateSolidBrush(colorref(BACKDROP));
         FillRect(dc, &client, background);
         _ = DeleteObject(background.into());
-        if let Some(map) = map {
-            let k = map.scale;
+        if let Some(scene) = scene {
+            let k = scene.scale;
             SetBkMode(dc, TRANSPARENT);
-            let name_font = font(k, 13.0, FW_SEMIBOLD);
-            let title_font = font(k, 12.0, FW_NORMAL);
-            let hint_font = font(k, 12.0, FW_NORMAL);
-            let mark = |dc| {
-                round_rect(
-                    dc,
-                    map.view,
-                    map.view_mark.fill().over(BACKDROP),
-                    map.view_mark.edge().map(|e| (e.over(BACKDROP), k)),
-                    map.view_mark.radius() * k,
-                );
-            };
-            if map.view_mark == ViewMark::Lens {
-                mark(dc);
-            }
-            for tile in &map.tiles {
-                let look = tile.look;
-                let ring = look.ring().map(|c| (c, 2.0 * k));
-                round_rect(dc, tile.rect, look.flat_fill(), ring, tile.radius);
-                // No icons from GDI: the app's first letter on a chip instead.
-                if let Some(at) = tile.icon {
-                    round_rect(dc, at, look.flat_chip(), None, 5.0 * k);
-                    line(
+            for item in &scene.items {
+                match item {
+                    Item::Shape(shape) => round_rect(
                         dc,
-                        &tile.letter,
-                        at,
-                        name_font,
-                        look.flat_text(),
-                        Align::Center,
-                    );
-                }
-                if !tile.label.is_empty() {
-                    line(
-                        dc,
-                        &tile.label,
-                        tile.name_rect,
-                        name_font,
-                        look.flat_text(),
-                        Align::Left,
-                    );
-                }
-                if let Some(at) = tile.title_rect.filter(|_| !tile.title.is_empty()) {
-                    let faint = Rgba::new(TEXT, look.text().alpha * TITLE_ALPHA);
-                    line(
-                        dc,
-                        &tile.title,
-                        at,
-                        title_font,
-                        faint.over(look.flat_fill()),
-                        Align::Left,
-                    );
+                        shape.rect,
+                        shape.fill.flat,
+                        shape.edge.map(|(paint, width)| (paint.flat, width)),
+                        shape.radius,
+                    ),
+                    Item::Text(t) => text(dc, t),
+                    // No icons from GDI: the app's first letter on a chip instead.
+                    Item::Icon(icon) => {
+                        round_rect(dc, icon.rect, icon.chip.flat, None, 5.0 * k);
+                        text(
+                            dc,
+                            &Text {
+                                rect: icon.rect,
+                                text: icon.letter.clone(),
+                                size: icon.rect.height * 0.55,
+                                weight: Weight::Semibold,
+                                color: icon.ink,
+                                under: icon.chip.flat,
+                                align: Align::Center,
+                                lines: Lines::One,
+                            },
+                        );
+                    }
                 }
             }
-            if map.view_mark == ViewMark::Bar {
-                mark(dc);
-            }
-            for note in &map.notes {
-                let (font, color) = match note.tone {
-                    Tone::Strong => (name_font, TEXT),
-                    Tone::Hint => (hint_font, HINT.over(BACKDROP)),
-                };
-                line(dc, &note.text, note.rect, font, color, note.align);
-            }
-            _ = DeleteObject(name_font.into());
-            _ = DeleteObject(title_font.into());
-            _ = DeleteObject(hint_font.into());
         }
         _ = EndPaint(hwnd, &ps);
     }

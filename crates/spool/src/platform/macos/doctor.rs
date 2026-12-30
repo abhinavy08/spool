@@ -10,7 +10,7 @@ use objc2_foundation::NSProcessInfo;
 use spool_core::{Config, KeyCombo};
 
 use super::backend::MacBackend;
-use super::input::ScrollTap;
+use super::input::{EventTap, Watch};
 use super::{Inbox, cf};
 use crate::app::Backend;
 use crate::doctor::{Check, shortcut_checks};
@@ -59,7 +59,7 @@ pub fn doctor(config: &Config, running: bool) -> Result<Vec<Check>, Report<Platf
         checks.extend(shortcut_checks(&backend.bind_keys(&combos)));
     }
     if let Some(modifiers) = config.scroll_modifiers {
-        checks.push(match ScrollTap::new(inbox, modifiers) {
+        checks.push(match EventTap::new(inbox, Watch::Scroll(modifiers)) {
             Some(_) => Check::ok("scroll-to-slide can watch the scroll wheel"),
             None => Check::warn(
                 "macOS won't let Spool watch the scroll wheel, so scroll-to-slide is off",

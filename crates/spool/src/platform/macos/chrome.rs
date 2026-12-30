@@ -30,7 +30,8 @@ use spool_core::{Command, Point, Rect};
 
 use super::{Inbox, Raw};
 use crate::icon;
-use crate::minimap::{Align, BACKDROP, MapMode, Minimap, Rgb, Rgba, TITLE_ALPHA, Tone, ViewMark};
+use crate::minimap::{Align, BACKDROP, Rgb, Rgba};
+use crate::scene::{Clicks, Item, Lines, Scene, Slot, Text, Weight};
 use crate::ui::{Anchor, FocusBorder, MenuEntry, Overlay, Tray};
 
 define_class!(
@@ -271,7 +272,7 @@ define_class!(
     #[unsafe(super(NSView))]
     #[thread_kind = MainThreadOnly]
     #[name = "SpoolMapView"]
-    #[ivars = Rc<Inbox>]
+    #[ivars = ViewIvars]
     struct MapView;
 
     impl MapView {
@@ -298,16 +299,23 @@ define_class!(
         #[unsafe(method(mouseDown:))]
         fn mouse_down(&self, event: &NSEvent) {
             let at = self.convertPoint_fromView(event.locationInWindow(), None);
-            self.ivars().push(Raw::MapClick(Point::new(at.x, at.y)));
+            let ivars = self.ivars();
+            ivars.inbox.push(Raw::SceneClick(ivars.slot, Point::new(at.x, at.y)));
         }
     }
 
     unsafe impl NSObjectProtocol for MapView {}
 );
 
+/// Where a panel's clicks go, and which panel it is.
+struct ViewIvars {
+    inbox: Rc<Inbox>,
+    slot: Slot,
+}
+
 impl MapView {
-    fn new(mtm: MainThreadMarker, inbox: Rc<Inbox>) -> Retained<MapView> {
-        let this = MapView::alloc(mtm).set_ivars(inbox);
+    fn new(mtm: MainThreadMarker, ivars: ViewIvars) -> Retained<MapView> {
+        let this = MapView::alloc(mtm).set_ivars(ivars);
         let frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(10.0, 10.0));
         // SAFETY: NSView's designated initialiser, called once on a fresh allocation.
         unsafe { msg_send![super(this), initWithFrame: frame] }
@@ -345,26 +353,42 @@ fn rgba(c: Rgba) -> Retained<NSColor> {
     color(c.rgb, c.alpha)
 }
 
-/// One line of text, cut short with an ellipsis when it doesn't fit, centred
-/// vertically in `rect`.
-fn text_line(
-    mtm: MainThreadMarker,
-    text: &str,
-    font: &NSFont,
-    tint: Rgba,
-    align: Align,
-    rect: Rect,
-) -> Retained<NSView> {
-    let field = NSTextField::labelWithString(&NSString::from_str(text), mtm);
-    field.setFont(Some(font));
-    field.setTextColor(Some(&rgba(tint)));
-    field.setAlignment(match align {
+fn font(size: f64, weight: Weight) -> Retained<NSFont> {
+    // SAFETY: immortal framework constants.
+    let weight = unsafe {
+        match weight {
+            Weight::Regular => NSFontWeightRegular,
+            Weight::Medium => NSFontWeightMedium,
+            Weight::Semibold => NSFontWeightSemibold,
+        }
+    };
+    NSFont::systemFontOfSize_weight(size, weight)
+}
+
+/// Text cut short with an ellipsis when it doesn't fit, centred vertically
+/// in its rectangle.
+fn text_view(mtm: MainThreadMarker, text: &Text) -> Retained<NSView> {
+    let string = NSString::from_str(&text.text);
+    let field = match text.lines {
+        Lines::One => NSTextField::labelWithString(&string, mtm),
+        Lines::Two => NSTextField::wrappingLabelWithString(&string, mtm),
+    };
+    field.setFont(Some(&font(text.size, text.weight)));
+    field.setTextColor(Some(&rgba(text.color.color)));
+    field.setAlignment(match text.align {
         Align::Left => NSTextAlignment::Left,
         Align::Center => NSTextAlignment::Center,
         Align::Right => NSTextAlignment::Right,
     });
     field.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
-    field.setMaximumNumberOfLines(1);
+    let rect = text.rect;
+    match text.lines {
+        Lines::One => field.setMaximumNumberOfLines(1),
+        Lines::Two => {
+            field.setMaximumNumberOfLines(2);
+            field.setPreferredMaxLayoutWidth(rect.width);
+        }
+    }
     let height = field.fittingSize().height.min(rect.height.max(1.0));
     field.setFrame(ns_rect(Rect::new(
         rect.x,
@@ -375,9 +399,9 @@ fn text_line(
     Retained::into_super(Retained::into_super(field))
 }
 
-/// The overview: a map of the strip, clickable when pinned, or the pill that
-/// flashes up after moving around.
-pub struct MapPanel {
+/// One of Spool's panels: the overview, the shortcut sheet, the search list,
+/// the workspaces overview or the hint bar, painted from a [`Scene`].
+pub struct ScenePanel {
     mtm: MainThreadMarker,
     panel: Retained<NSPanel>,
     view: Retained<MapView>,
@@ -385,16 +409,16 @@ pub struct MapPanel {
     icons: RefCell<HashMap<String, Option<Retained<NSImage>>>>,
 }
 
-impl MapPanel {
-    pub fn new(mtm: MainThreadMarker, inbox: Rc<Inbox>) -> MapPanel {
+impl ScenePanel {
+    pub fn new(mtm: MainThreadMarker, inbox: Rc<Inbox>, slot: Slot) -> ScenePanel {
         let panel = floating_panel(mtm);
         // Dark whatever the system's setting, so the blur matches the tiles.
         // SAFETY: an immortal framework constant.
         let dark = NSAppearance::appearanceNamed(unsafe { NSAppearanceNameDarkAqua });
         panel.setAppearance(dark.as_deref());
-        let view = MapView::new(mtm, inbox);
+        let view = MapView::new(mtm, ViewIvars { inbox, slot });
         panel.setContentView(Some(&view));
-        MapPanel {
+        ScenePanel {
             mtm,
             panel,
             view,
@@ -420,10 +444,9 @@ impl MapPanel {
             .clone()
     }
 
-    pub fn show(&self, map: &Minimap) {
+    pub fn show(&self, scene: &Scene) {
         let mtm = self.mtm;
-        let k = map.scale;
-        let size = Rect::new(0.0, 0.0, map.frame.width, map.frame.height);
+        let size = Rect::new(0.0, 0.0, scene.frame.width, scene.frame.height);
         let mut views: Vec<Retained<NSView>> = Vec::new();
 
         // The backdrop: what's behind, blurred, then darkened a little.
@@ -437,7 +460,7 @@ impl MapPanel {
             // SAFETY: CALayer's own property setters, with plain values; the
             // layer belongs to the view, which we keep below.
             unsafe {
-                let _: () = msg_send![&*layer, setCornerRadius: map.radius];
+                let _: () = msg_send![&*layer, setCornerRadius: scene.radius];
                 let _: () = msg_send![&*layer, setMasksToBounds: true];
             }
         }
@@ -446,110 +469,55 @@ impl MapPanel {
             mtm,
             size,
             rgba(Rgba::new(BACKDROP, 0.35)),
-            map.radius,
+            scene.radius,
         )));
 
-        let mark = || {
-            let mark = plate(
-                mtm,
-                map.view,
-                rgba(map.view_mark.fill()),
-                map.view_mark.radius() * k,
-            );
-            if let Some(edge) = map.view_mark.edge() {
-                mark.setBorderWidth(1.0);
-                mark.setBorderColor(&rgba(edge));
-            }
-            Retained::into_super(mark)
-        };
-        if map.view_mark == ViewMark::Lens {
-            views.push(mark());
-        }
-
-        // SAFETY: immortal framework constants.
-        let (medium, semibold) = unsafe { (NSFontWeightMedium, NSFontWeightSemibold) };
-        let name_font = NSFont::systemFontOfSize_weight(12.0 * k, medium);
-        let title_font = NSFont::systemFontOfSize(11.0 * k);
-        let letter_font = NSFont::systemFontOfSize_weight(11.0 * k, semibold);
-        for tile in &map.tiles {
-            let fill = plate(mtm, tile.rect, rgba(tile.look.fill()), tile.radius);
-            if let Some(ring) = tile.look.ring() {
-                fill.setBorderWidth(2.0 * k);
-                fill.setBorderColor(&color(ring, 1.0));
-            }
-            views.push(Retained::into_super(fill));
-            let text = tile.look.text();
-            if let Some(at) = tile.icon {
-                match self.icon(&tile.app_id) {
+        let k = scene.scale;
+        for item in &scene.items {
+            match item {
+                Item::Shape(shape) => {
+                    let fill = plate(mtm, shape.rect, rgba(shape.fill.color), shape.radius);
+                    if let Some((edge, width)) = shape.edge {
+                        fill.setBorderWidth(width);
+                        fill.setBorderColor(&rgba(edge.color));
+                    }
+                    views.push(Retained::into_super(fill));
+                }
+                Item::Text(text) => views.push(text_view(mtm, text)),
+                Item::Icon(icon) => match self.icon(&icon.app_id) {
                     Some(image) => {
-                        let icon = NSImageView::imageViewWithImage(&image, mtm);
-                        icon.setImageScaling(NSImageScaling::ScaleProportionallyUpOrDown);
-                        icon.setFrame(ns_rect(at));
-                        icon.setAlphaValue(text.alpha);
-                        views.push(Retained::into_super(Retained::into_super(icon)));
+                        let view = NSImageView::imageViewWithImage(&image, mtm);
+                        view.setImageScaling(NSImageScaling::ScaleProportionallyUpOrDown);
+                        view.setFrame(ns_rect(icon.rect));
+                        view.setAlphaValue(icon.alpha);
+                        views.push(Retained::into_super(Retained::into_super(view)));
                     }
                     // No bundle to take an icon from: the app's first letter.
                     None => {
-                        views.push(Retained::into_super(plate(
+                        let chip = plate(mtm, icon.rect, rgba(icon.chip.color), 5.0 * k);
+                        views.push(Retained::into_super(chip));
+                        views.push(text_view(
                             mtm,
-                            at,
-                            rgba(tile.look.chip()),
-                            5.0 * k,
-                        )));
-                        views.push(text_line(
-                            mtm,
-                            &tile.letter,
-                            &letter_font,
-                            text,
-                            Align::Center,
-                            at,
+                            &Text {
+                                rect: icon.rect,
+                                text: icon.letter.clone(),
+                                size: icon.rect.height * 0.55,
+                                weight: Weight::Semibold,
+                                color: icon.ink,
+                                under: icon.chip.flat,
+                                align: Align::Center,
+                                lines: Lines::One,
+                            },
                         ));
                     }
-                }
+                },
             }
-            if !tile.label.is_empty() {
-                views.push(text_line(
-                    mtm,
-                    &tile.label,
-                    &name_font,
-                    text,
-                    Align::Left,
-                    tile.name_rect,
-                ));
-            }
-            if let Some(at) = tile.title_rect.filter(|_| !tile.title.is_empty()) {
-                let faint = Rgba::new(text.rgb, text.alpha * TITLE_ALPHA);
-                views.push(text_line(
-                    mtm,
-                    &tile.title,
-                    &title_font,
-                    faint,
-                    Align::Left,
-                    at,
-                ));
-            }
-        }
-        if map.view_mark == ViewMark::Bar {
-            views.push(mark());
-        }
-
-        for note in &map.notes {
-            let (font, tint) = match note.tone {
-                Tone::Strong => (
-                    NSFont::systemFontOfSize_weight(12.0 * k, medium),
-                    Rgba::new(crate::minimap::TEXT, 1.0),
-                ),
-                Tone::Hint => (NSFont::systemFontOfSize(11.0 * k), crate::minimap::HINT),
-            };
-            views.push(text_line(
-                mtm, &note.text, &font, tint, note.align, note.rect,
-            ));
         }
         self.view.setSubviews(&NSArray::from_retained_slice(&views));
 
         self.panel
-            .setIgnoresMouseEvents(map.mode == MapMode::Glance);
-        let f = map.frame;
+            .setIgnoresMouseEvents(scene.clicks == Clicks::Pass);
+        let f = scene.frame;
         // AppKit's y axis points up from the primary display's bottom edge.
         let y = primary_frame(mtm).height - f.y - f.height;
         self.panel.setFrame_display(

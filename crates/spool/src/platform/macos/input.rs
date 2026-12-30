@@ -240,27 +240,41 @@ fn key_code(key: Key) -> u32 {
     }
 }
 
-// ---- scrolling ----
+// ---- scrolling and modifier keys ----
+
+/// What an [`EventTap`] is for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Watch {
+    /// Swallow scrolling while these modifiers are held, as strip scrolling.
+    Scroll(Modifiers),
+    /// Report every change of the held modifier keys, swallowing nothing.
+    Modifiers,
+}
 
 struct TapContext {
     inbox: Rc<Inbox>,
-    modifiers: Modifiers,
+    watch: Watch,
     port: Cell<CFTypeRef>,
 }
 
-/// Swallows scroll events while the modifiers are held and reports them as strip
-/// scrolling. An active tap needs the Accessibility permission, which we have.
-pub struct ScrollTap {
+/// A Quartz event tap on the session's input. Taps need the Accessibility
+/// permission, which Spool has.
+pub struct EventTap {
     context: Box<TapContext>,
     port: Cf,
     source: Cf,
 }
 
-impl ScrollTap {
-    pub fn new(inbox: Rc<Inbox>, modifiers: Modifiers) -> Option<ScrollTap> {
+impl EventTap {
+    pub fn new(inbox: Rc<Inbox>, watch: Watch) -> Option<EventTap> {
+        let (option, mask) = match watch {
+            Watch::Scroll(_) => (kCGEventTapOptionDefault, 1 << kCGEventScrollWheel),
+            // Listen-only: it can't hold up typing, and needs no reply.
+            Watch::Modifiers => (kCGEventTapOptionListenOnly, 1 << kCGEventFlagsChanged),
+        };
         let mut context = Box::new(TapContext {
             inbox,
-            modifiers,
+            watch,
             port: Cell::new(ptr::null()),
         });
         let info: *mut TapContext = &mut *context;
@@ -269,9 +283,9 @@ impl ScrollTap {
             Cf::owned(CGEventTapCreate(
                 kCGSessionEventTap,
                 kCGHeadInsertEventTap,
-                kCGEventTapOptionDefault,
-                1 << kCGEventScrollWheel,
-                scroll_callback,
+                option,
+                mask,
+                tap_callback,
                 info.cast(),
             ))
         }?;
@@ -283,7 +297,7 @@ impl ScrollTap {
             CFRunLoopAddSource(CFRunLoopGetMain(), source.as_ptr(), kCFRunLoopCommonModes);
             CGEventTapEnable(port.as_ptr(), true);
         }
-        Some(ScrollTap {
+        Some(EventTap {
             context,
             port,
             source,
@@ -291,7 +305,7 @@ impl ScrollTap {
     }
 }
 
-impl Drop for ScrollTap {
+impl Drop for EventTap {
     fn drop(&mut self) {
         // SAFETY: both were set up in `new`.
         unsafe {
@@ -306,7 +320,7 @@ impl Drop for ScrollTap {
     }
 }
 
-unsafe extern "C" fn scroll_callback(
+unsafe extern "C" fn tap_callback(
     _proxy: *mut c_void,
     kind: u32,
     event: CFTypeRef,
@@ -326,7 +340,16 @@ unsafe extern "C" fn scroll_callback(
     }
     // SAFETY: CG passes a live event for the duration of the call.
     let flags = unsafe { CGEventGetFlags(event) };
-    if kind != kCGEventScrollWheel || held_modifiers(flags) != context.modifiers {
+    let wanted = match context.watch {
+        Watch::Modifiers => {
+            if kind == kCGEventFlagsChanged {
+                context.inbox.push(Raw::Modifiers(held_modifiers(flags)));
+            }
+            return event;
+        }
+        Watch::Scroll(modifiers) => modifiers,
+    };
+    if kind != kCGEventScrollWheel || held_modifiers(flags) != wanted {
         return event;
     }
     let (dx, dy, at) = unsafe {

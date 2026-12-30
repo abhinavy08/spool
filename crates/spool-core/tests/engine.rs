@@ -1133,6 +1133,30 @@ fn a_window_taken_to_another_workspace_is_followed_and_found_again() {
     );
 }
 
+#[test]
+fn the_workspaces_overview_lists_every_workspace_top_to_bottom() {
+    let mut w = World::three_windows();
+    w.os.focused = Some(2);
+    w.send(Event::FocusChanged);
+    w.command(Command::MoveToWorkspaceDown);
+    let ids = |row: &spool_core::WorkspaceRow| -> Vec<u64> {
+        row.columns
+            .iter()
+            .flat_map(|c| c.windows.iter().map(|w| w.id.0))
+            .collect()
+    };
+    let all = w.engine.workspaces();
+    let rows: Vec<Vec<u64>> = all.iter().flat_map(|a| a.rows.iter().map(ids)).collect();
+    assert_eq!(rows, [vec![1, 3], vec![2]]);
+    assert_eq!(all.map(|a| a.current), Some(1), "we followed it down");
+
+    w.command(Command::FocusWorkspaceDown);
+    let all = w.engine.workspaces();
+    let rows: Vec<Vec<u64>> = all.iter().flat_map(|a| a.rows.iter().map(ids)).collect();
+    assert_eq!(rows, [vec![1, 3], vec![2], vec![]], "the new one is empty");
+    assert_eq!(all.map(|a| a.current), Some(2));
+}
+
 /// A fresh engine on the same windows, as after quitting and starting Spool.
 fn restart(os: &mut Fake, session: Session) -> Engine {
     let config = Config::parse("gap = 10\npadding = 0").unwrap_or_else(|e| unreachable!("{e}"));

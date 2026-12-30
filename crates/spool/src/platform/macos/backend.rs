@@ -14,14 +14,14 @@ use spool_core::{
 };
 
 use super::cf::{self, Element, Observer};
-use super::chrome::{BorderPanel, MapPanel, MenuBar, OverlayPanel};
-use super::input::{HotKeys, ScrollTap};
+use super::chrome::{BorderPanel, MenuBar, OverlayPanel, ScenePanel};
+use super::input::{EventTap, HotKeys, Watch};
 use super::sys::{
     CGEventSourceButtonState, Pid, kAXErrorCannotComplete, kCGEventSourceStateCombinedSessionState,
 };
 use super::{AxNote, Inbox, Raw, WorkspaceNote, schedule};
 use crate::app::{Backend, Input, ScrollUnavailable};
-use crate::minimap::Minimap;
+use crate::scene::{Scene, Slot};
 use crate::ui::{FocusBorder, Overlay, Tray};
 
 struct CachedWindow {
@@ -47,12 +47,15 @@ pub struct MacBackend {
     apps: HashMap<Pid, Element>,
     windows: HashMap<WindowId, CachedWindow>,
     hotkeys: HotKeys,
-    scroll: Option<ScrollTap>,
+    scroll: Option<EventTap>,
+    /// Watches the modifier keys while the hint bar is on.
+    modifiers: Option<EventTap>,
     /// Created on first use: `spool list` and friends never show either.
     menu_bar: Option<MenuBar>,
     overlay: Option<OverlayPanel>,
-    /// The overview, and what it shows (to find the window under a click).
-    map: Option<(MapPanel, Minimap)>,
+    /// Spool's panels, made on first use, and what each shows (to find the
+    /// window under a click).
+    scenes: HashMap<Slot, (ScenePanel, Scene)>,
     /// Made on first use.
     border: Option<BorderPanel>,
     /// While windows slide: apps whose enhanced UI Spool turned off, to turn
@@ -71,9 +74,10 @@ impl MacBackend {
             apps: HashMap::new(),
             windows: HashMap::new(),
             scroll: None,
+            modifiers: None,
             menu_bar: None,
             overlay: None,
-            map: None,
+            scenes: HashMap::new(),
             border: None,
             enhanced_held: None,
         }
@@ -126,6 +130,10 @@ impl MacBackend {
             Raw::Displays => Event::DisplaysChanged,
             Raw::Hotkey(combo) => return out.push(Input::Hotkey(combo)),
             Raw::Scroll { delta, at } => Event::Scroll { delta, at },
+            Raw::Modifiers(held) => {
+                out.push(Input::Modifiers(held));
+                return;
+            }
             Raw::Attach { pid, attempt } => {
                 if !self.attach(pid, attempt) {
                     return;
@@ -137,8 +145,8 @@ impl MacBackend {
                 out.push(Input::ConfigTouched);
                 return;
             }
-            Raw::MapClick(at) => {
-                if let Some(window) = self.map.as_ref().and_then(|(_, map)| map.hit(at)) {
+            Raw::SceneClick(slot, at) => {
+                if let Some(window) = self.scenes.get(&slot).and_then(|(_, scene)| scene.hit(at)) {
                     out.push(Input::Pick(window));
                 }
                 return;
@@ -492,11 +500,22 @@ impl Backend for MacBackend {
     ) -> Result<(), ScrollUnavailable> {
         self.scroll = None;
         if let Some(modifiers) = modifiers {
-            self.scroll = Some(ScrollTap::new(self.inbox.clone(), modifiers).ok_or(
-                ScrollUnavailable::Refused(
-                    "macOS refused to let Spool watch the scroll wheel (check Accessibility)",
-                ),
-            )?);
+            self.scroll = Some(
+                EventTap::new(self.inbox.clone(), Watch::Scroll(modifiers)).ok_or(
+                    ScrollUnavailable::Refused(
+                        "macOS refused to let Spool watch the scroll wheel (check Accessibility)",
+                    ),
+                )?,
+            );
+        }
+        Ok(())
+    }
+
+    fn watch_modifiers(&mut self, on: bool) -> Result<(), &'static str> {
+        self.modifiers = None;
+        if on {
+            let tap = EventTap::new(self.inbox.clone(), Watch::Modifiers);
+            self.modifiers = Some(tap.ok_or("macOS refused to let Spool watch the keyboard")?);
         }
         Ok(())
     }
@@ -536,17 +555,18 @@ impl Backend for MacBackend {
         self.windows.get(&window)?.element.text("AXTitle")
     }
 
-    fn show_map(&mut self, map: &Minimap) {
+    fn show_scene(&mut self, slot: Slot, scene: &Scene) {
         let (mtm, inbox) = (self.mtm, self.inbox.clone());
         let (panel, shown) = self
-            .map
-            .get_or_insert_with(|| (MapPanel::new(mtm, inbox), map.clone()));
-        panel.show(map);
-        shown.clone_from(map);
+            .scenes
+            .entry(slot)
+            .or_insert_with(|| (ScenePanel::new(mtm, inbox, slot), scene.clone()));
+        panel.show(scene);
+        shown.clone_from(scene);
     }
 
-    fn hide_map(&mut self) {
-        if let Some((panel, _)) = &self.map {
+    fn hide_scene(&mut self, slot: Slot) {
+        if let Some((panel, _)) = self.scenes.get(&slot) {
             panel.hide();
         }
     }
