@@ -149,6 +149,7 @@ The shortcut list (`ctrl+alt+/`) groups them the same way.
 | `1` … `9` | jump to column 1 … 9 |
 | `` ` `` | back to the previously focused window |
 | `m` | go to the next display (cycles between monitors) |
+| `u` / `i` (or `pageup` / `pagedown`) | go to the workspace above / below |
 | `c` | centre the focused column |
 
 **Rearrange**
@@ -161,6 +162,7 @@ The shortcut list (`ctrl+alt+/`) groups them the same way.
 | `]` | take it back out into its own column |
 | `n` | send the window to the next display |
 | `shift+n` | send the whole strip to the next display (again to bring it back) |
+| `shift+u` / `shift+i` | take the window to the workspace above / below |
 | `` shift+` `` | bring the previous window beside this one, half and half |
 | `shift+a` | arrange windows as in your [layout](#a-layout-at-start) |
 
@@ -201,6 +203,19 @@ The shortcut list (`ctrl+alt+/`) groups them the same way.
 - Resize a window by hand and its column keeps the new width.
 - Drag a tiled window and it snaps back when you let go. Float it with `t` to
   move it freely.
+
+### Workspaces
+
+Each display can hold several strips, stacked like the floors of a building,
+for example one for work and one for chat. `ctrl+alt+i` goes down a floor,
+`ctrl+alt+u` goes up; below the last one there's always a fresh, empty floor,
+and a floor you leave empty disappears. `shift` with either takes the focused
+window along. Windows on other floors are parked out of sight, and focusing
+one (an app key, the app switcher, a click on its Dock icon) brings its floor
+back. A notice says which floor you're on.
+
+Workspaces are Spool's own, inside one macOS Space or Windows virtual desktop,
+so switching is instant and needs no system settings.
 
 ### Floating windows
 
@@ -383,7 +398,7 @@ key = "ctrl+alt+d"
   name next to its id.
 - A key that's already a shortcut is refused with a message saying which one.
   To reuse it, free it first with `"ctrl+alt+t" = "none"` under `[bindings]`.
-  Free `ctrl+alt` letters by default: `b d g i p q s u v x y z`.
+  Free `ctrl+alt` letters by default: `b d g p q s v x y z`.
 - An app with no tiled window but floating ones (`float = true`, or floated
   with `t`): the key brings those forward, one per press.
 - App keys appear in the shortcut list (`ctrl+alt+/`) as "jump to Ghostty".
@@ -451,7 +466,7 @@ ignored-apps = ["com.apple.calculator"]
   `focus-previous`, `move-left`, `move-right`, `move-up`,
   `move-down`, `consume-into-left`, `expel`, `grow-width`, `shrink-width`,
   `grow-height`, `shrink-height`, `cycle-width`,
-  `cycle-width-back`, `toggle-full-width`, `center`, `toggle-float`, `focus-floating`, `close-window`, `bring-previous`, `apply-layout`,
+  `cycle-width-back`, `toggle-full-width`, `center`, `toggle-float`, `focus-floating`, `focus-workspace-up`, `focus-workspace-down`, `move-to-workspace-up`, `move-to-workspace-down`, `close-window`, `bring-previous`, `apply-layout`,
   `focus-next-display`, `move-to-next-display`, `move-strip-to-next-display`, `retile`, `toggle-pause`, `toggle-overview`, `show-shortcuts`,
   `open-config`, `reload-config`, `quit`.
 - A wrong key or action name gives a clear error, and `spool check-config`

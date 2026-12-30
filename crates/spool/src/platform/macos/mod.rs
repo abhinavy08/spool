@@ -478,6 +478,7 @@ pub fn preview_ui() -> Result<(), Report<PlatformError>> {
         windows: 4,
         column: Some((2, 4)),
         paused: false,
+        workspace: (1, 1),
         display: Some(screen),
     };
     let mut menu = MenuBar::new(mtm, Rc::new(Inbox::default()));

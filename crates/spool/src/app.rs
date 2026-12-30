@@ -341,6 +341,11 @@ impl<B: Backend> App<B> {
                     moved |= shows_map(command);
                     self.engine
                         .handle(&mut self.backend, Event::Command(command), now);
+                    if is_workspace_command(command) {
+                        let (n, of) = self.engine.status().workspace;
+                        let text = format!("Workspace {n} of {of}");
+                        self.show(Showing::Notice, text, Anchor::Bottom, now + NOTICE_FOR);
+                    }
                 }
             }
         }
@@ -588,6 +593,16 @@ impl<B: Backend> App<B> {
 }
 
 /// Moving around shows where you are; other commands don't.
+fn is_workspace_command(command: Command) -> bool {
+    matches!(
+        command,
+        Command::FocusWorkspaceUp
+            | Command::FocusWorkspaceDown
+            | Command::MoveToWorkspaceUp
+            | Command::MoveToWorkspaceDown
+    )
+}
+
 fn shows_map(command: Command) -> bool {
     matches!(
         command,

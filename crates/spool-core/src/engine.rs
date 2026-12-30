@@ -224,6 +224,46 @@ struct Pass {
     motion: Motion,
 }
 
+/// Up or down the workspaces of a display.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Vertical {
+    Up,
+    Down,
+}
+
+/// A display's workspaces other than the active one.
+#[derive(Debug, Default)]
+struct Hidden {
+    /// Above the active one, nearest last.
+    above: Vec<Strip>,
+    /// Below it, nearest first.
+    below: Vec<Strip>,
+}
+
+impl Hidden {
+    fn strips(&self) -> impl Iterator<Item = &Strip> {
+        self.above.iter().chain(&self.below)
+    }
+
+    /// Takes a closed window out; a workspace left empty goes too.
+    fn remove(&mut self, id: WindowId) {
+        for strip in self.above.iter_mut().chain(&mut self.below) {
+            strip.remove(id);
+        }
+        self.above.retain(|s| !s.is_empty());
+        self.below.retain(|s| !s.is_empty());
+    }
+
+    /// How many switches, and which way, reach the workspace holding `id`.
+    fn steps_to(&self, id: WindowId) -> Option<(Vertical, usize)> {
+        if let Some(i) = self.above.iter().position(|s| s.contains(id)) {
+            return Some((Vertical::Up, self.above.len() - i));
+        }
+        let i = self.below.iter().position(|s| s.contains(id))?;
+        Some((Vertical::Down, i + 1))
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Mode {
     Tiling,
@@ -319,6 +359,8 @@ pub struct Status {
     pub column: Option<(usize, usize)>,
     /// Tiling is paused: windows are left where they are.
     pub paused: bool,
+    /// `(workspace, workspace count)` on the active display, 1-based.
+    pub workspace: (usize, usize),
     /// The active display's frame, for placing overlays.
     pub display: Option<Rect>,
 }
@@ -337,6 +379,11 @@ pub struct Engine {
     floated: Vec<(WindowId, String)>,
     /// Windows the backend was told to keep on top.
     pinned: HashSet<WindowId>,
+    /// Each display's workspaces other than the active one, which is in
+    /// `strips`. Their windows are parked out of sight.
+    hidden: HashMap<DisplayId, Hidden>,
+    /// Windows of a workspace just switched away from, and where to park them.
+    to_park: Vec<(WindowId, Rect)>,
     /// What the backend calls each display, for `[displays]` rules.
     display_names: HashMap<DisplayId, String>,
     /// Windows of floating apps already seen, so each is sized only when it
@@ -376,6 +423,8 @@ impl Engine {
             floated: Vec::new(),
             pinned: HashSet::new(),
             display_names: HashMap::new(),
+            hidden: HashMap::new(),
+            to_park: Vec::new(),
             placed: HashSet::new(),
             to_float: Vec::new(),
             active_display: None,
@@ -423,6 +472,9 @@ impl Engine {
             windows: self.windows.len(),
             column,
             paused: self.mode == Mode::Paused,
+            workspace: self
+                .current_display()
+                .map_or((1, 1), |d| self.workspace_position(d)),
             display: self
                 .current_display()
                 .and_then(|d| self.display(d))
@@ -551,6 +603,10 @@ impl Engine {
         self.sync_pins(p);
         let animate = self.config.animation_ms > 0;
         let mut moves = Vec::new();
+        for (id, spot) in mem::take(&mut self.to_park) {
+            self.tracks.retain(|t| t.window != id);
+            moves.extend(self.show(id, spot));
+        }
         let mut started = false;
         for (d, pass) in mem::take(&mut self.dirty) {
             for change in self.layout(d, pass.view) {
@@ -603,7 +659,14 @@ impl Engine {
         let moves: Vec<WindowMove> = self
             .displays
             .iter()
-            .filter_map(|display| self.strips.get(&display.id).map(|strip| (display, strip)))
+            .flat_map(|display| {
+                let hidden = self.hidden.get(&display.id);
+                self.strips
+                    .get(&display.id)
+                    .into_iter()
+                    .chain(hidden.into_iter().flat_map(Hidden::strips))
+                    .map(move |strip| (display, strip))
+            })
             .flat_map(|(display, strip)| {
                 strip
                     .placements(&display.area, &s)
@@ -645,6 +708,10 @@ impl Engine {
             Command::MoveToNextDisplay => return self.move_to_next_display(),
             Command::MoveStripToNextDisplay => return self.move_strip_to_next_display(),
             Command::FocusNextDisplay => return self.focus_next_display(),
+            Command::FocusWorkspaceUp => return self.focus_workspace(Vertical::Up),
+            Command::FocusWorkspaceDown => return self.focus_workspace(Vertical::Down),
+            Command::MoveToWorkspaceUp => return self.move_to_workspace(Vertical::Up),
+            Command::MoveToWorkspaceDown => return self.move_to_workspace(Vertical::Down),
             Command::TogglePause => return self.pause(p),
             Command::FocusPrevious => return self.focus_previous(),
             Command::BringPrevious => return self.bring_previous(),
@@ -722,6 +789,10 @@ impl Engine {
             | Command::MoveToNextDisplay
             | Command::MoveStripToNextDisplay
             | Command::FocusNextDisplay
+            | Command::FocusWorkspaceUp
+            | Command::FocusWorkspaceDown
+            | Command::MoveToWorkspaceUp
+            | Command::MoveToWorkspaceDown
             | Command::TogglePause
             | Command::FocusPrevious
             | Command::BringPrevious
@@ -743,6 +814,8 @@ impl Engine {
     fn pause<P: Platform>(&mut self, p: &mut P) {
         self.restore(p);
         self.strips.values_mut().for_each(|s| *s = Strip::default());
+        self.hidden.clear();
+        self.to_park.clear();
         self.windows.clear();
         self.floating.clear();
         self.floated.clear();
@@ -979,6 +1052,7 @@ impl Engine {
         if !self.windows.contains_key(&target) {
             return;
         }
+        self.reveal_workspace_of(target);
         let Some(d) = self.display_of(target) else {
             return;
         };
@@ -1505,6 +1579,9 @@ impl Engine {
 
     fn remove(&mut self, id: WindowId) {
         let display = self.display_of(id);
+        for hidden in self.hidden.values_mut() {
+            hidden.remove(id);
+        }
         self.floated.retain(|(w, _)| *w != id);
         self.pinned.remove(&id);
         self.windows.remove(&id);
@@ -1542,6 +1619,7 @@ impl Engine {
             }
             self.pending_focus = None;
         }
+        self.reveal_workspace_of(id);
         let Some(d) = self.display_of(id) else { return };
         self.active_display = Some(d);
         if let Some(strip) = self.strips.get_mut(&d)
@@ -1549,6 +1627,122 @@ impl Engine {
         {
             strip.focus(id);
             self.mark(d, View::Reveal);
+        }
+    }
+
+    // ---- workspaces ----
+
+    /// `(workspace, count)` on display `d`, 1-based.
+    fn workspace_position(&self, d: DisplayId) -> (usize, usize) {
+        let (above, below) = self
+            .hidden
+            .get(&d)
+            .map_or((0, 0), |h| (h.above.len(), h.below.len()));
+        (above + 1, above + 1 + below)
+    }
+
+    fn focus_workspace(&mut self, dir: Vertical) {
+        let Some(d) = self.current_display() else {
+            return;
+        };
+        if self.switch_workspace(d, dir) {
+            self.focus_request = self.strips.get(&d).and_then(Strip::focused_window);
+        }
+    }
+
+    fn move_to_workspace(&mut self, dir: Vertical) {
+        let Some(d) = self.current_display() else {
+            return;
+        };
+        let Some(strip) = self.strips.get_mut(&d) else {
+            return;
+        };
+        let Some(id) = strip.focused_window() else {
+            return;
+        };
+        let width = strip
+            .focused_column()
+            .map_or(ColumnWidth::Fraction(self.config.default_width), |c| {
+                c.width()
+            });
+        strip.remove(id);
+        let moved = self.switch_workspace(d, dir);
+        if let Some(strip) = self.strips.get_mut(&d) {
+            strip.insert(id, width, Slot::AfterFocused, Focus::Take);
+        }
+        if moved {
+            self.focus_request = Some(id);
+        }
+        self.mark(d, View::Reveal);
+    }
+
+    /// Makes the workspace above / below `d`'s active one; false when there
+    /// is none that way (below the last, an empty one is made unless the
+    /// active one is already empty). An empty workspace left behind is dropped.
+    fn switch_workspace(&mut self, d: DisplayId, dir: Vertical) -> bool {
+        let Some(current) = self.strips.get(&d) else {
+            return false;
+        };
+        let current_empty = current.is_empty();
+        let hidden = self.hidden.entry(d).or_default();
+        let next = match dir {
+            Vertical::Up => match hidden.above.pop() {
+                Some(strip) => strip,
+                None => return false,
+            },
+            Vertical::Down if hidden.below.is_empty() => {
+                if current_empty {
+                    return false;
+                }
+                Strip::default()
+            }
+            Vertical::Down => hidden.below.remove(0),
+        };
+        let Some(slot) = self.strips.get_mut(&d) else {
+            return false;
+        };
+        let old = mem::replace(slot, next);
+        self.park(d, &old);
+        if !old.is_empty() {
+            let hidden = self.hidden.entry(d).or_default();
+            match dir {
+                Vertical::Up => hidden.below.insert(0, old),
+                Vertical::Down => hidden.above.push(old),
+            }
+        }
+        self.active_display = Some(d);
+        self.mark(d, View::Reveal);
+        true
+    }
+
+    /// Parks every window of a workspace being switched away from.
+    fn park(&mut self, d: DisplayId, strip: &Strip) {
+        let Some(display) = self.display(d).copied() else {
+            return;
+        };
+        let s = self.config.layout_settings();
+        for pl in strip.placements(&display.area, &s) {
+            let spot = parking_spot(&self.displays, &display, pl.frame);
+            if let Some(m) = self.windows.get_mut(&pl.window) {
+                m.parked = true;
+                m.slot = Some(pl.frame);
+                m.last_applied = Some(spot);
+            }
+            self.to_park.push((pl.window, spot));
+        }
+    }
+
+    /// If `id` is on a hidden workspace, switches its display to it.
+    fn reveal_workspace_of(&mut self, id: WindowId) {
+        let Some((d, (dir, steps))) = self
+            .hidden
+            .iter()
+            .find_map(|(&d, h)| h.steps_to(id).map(|s| (d, s)))
+        else {
+            return;
+        };
+        for _ in 0..steps {
+            self.switch_workspace(d, dir);
         }
     }
 
@@ -1565,11 +1759,12 @@ impl Engine {
             .collect();
         // Columns from a display that went away move to the primary display.
         for id in vanished {
+            let hidden = self.hidden.remove(&id).unwrap_or_default();
             if let (Some(strip), Some(to)) = (self.strips.remove(&id), fallback) {
-                self.strips
-                    .entry(to)
-                    .or_default()
-                    .append_columns(strip.columns().iter().cloned());
+                let target = self.strips.entry(to).or_default();
+                for strip in std::iter::once(&strip).chain(hidden.strips()) {
+                    target.append_columns(strip.columns().iter().cloned());
+                }
             }
         }
         current

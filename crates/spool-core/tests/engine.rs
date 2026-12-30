@@ -1040,3 +1040,60 @@ fn a_display_rule_sets_new_windows_widths_there() {
         .and_then(|s| s.columns().first().map(|c| c.width()));
     assert_eq!(width, Some(spool_core::ColumnWidth::Fraction(0.25)));
 }
+
+#[test]
+fn a_new_workspace_below_hides_this_one_and_takes_new_windows() {
+    let mut w = World::three_windows();
+    w.command(Command::FocusWorkspaceDown);
+    assert_eq!(w.order(), Vec::<u64>::new(), "an empty workspace");
+    assert_eq!(w.engine.status().workspace, (2, 2));
+    assert!(
+        (1..=3).all(|id| !w.os.on_screen(id)),
+        "the others are parked"
+    );
+
+    w.os.open(4, 0.0, 300.0);
+    w.os.focused = Some(4);
+    w.send(Event::WindowsChanged(Scope::App(AppId(4))));
+    assert_eq!(w.order(), [4]);
+
+    w.command(Command::FocusWorkspaceUp);
+    assert_eq!(w.order(), [1, 2, 3]);
+    assert!(w.os.on_screen(1) && !w.os.on_screen(4));
+    assert_eq!(w.engine.status().workspace, (1, 2));
+}
+
+#[test]
+fn an_empty_workspace_goes_away_when_left() {
+    let mut w = World::three_windows();
+    w.command(Command::FocusWorkspaceDown);
+    w.command(Command::FocusWorkspaceUp);
+    assert_eq!(w.engine.status().workspace, (1, 1));
+    w.command(Command::FocusWorkspaceUp);
+    assert_eq!(w.order(), [1, 2, 3], "nothing above the first");
+}
+
+#[test]
+fn a_window_taken_to_another_workspace_is_followed_and_found_again() {
+    let mut w = World::three_windows();
+    w.os.focused = Some(2);
+    w.send(Event::FocusChanged);
+    w.command(Command::MoveToWorkspaceDown);
+    assert_eq!(w.order(), [2], "it went down, and so did we");
+    assert_eq!(w.os.focused, Some(2));
+
+    w.command(Command::FocusWorkspaceUp);
+    assert_eq!(w.order(), [1, 3]);
+    w.send(Event::FocusWindow(WindowId(2)));
+    assert_eq!(w.order(), [2], "focusing it brings its workspace back");
+    assert!(w.os.on_screen(2));
+
+    w.command(Command::FocusWorkspaceUp);
+    w.os.windows.remove(&2);
+    w.send(Event::WindowGone(WindowId(2)));
+    assert_eq!(
+        w.engine.status().workspace,
+        (1, 1),
+        "closing it empties its workspace"
+    );
+}

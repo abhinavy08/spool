@@ -109,6 +109,13 @@ pub enum Command {
     MoveToNextDisplay,
     /// Focus the next display's strip, cycling round.
     FocusNextDisplay,
+    /// Switch this display to the workspace (strip) above / below; below the
+    /// last one is a new, empty one.
+    FocusWorkspaceUp,
+    FocusWorkspaceDown,
+    /// Take the focused window to the workspace above / below, and follow it.
+    MoveToWorkspaceUp,
+    MoveToWorkspaceDown,
     /// Move every column of this display, in order, to the next display.
     MoveStripToNextDisplay,
     /// Rescan every window and lay everything out again.
@@ -128,7 +135,7 @@ pub enum Command {
 }
 
 /// Commands with a fixed name, in the order help texts list them.
-const NAMED: [(Command, &str, &str); 36] = [
+const NAMED: [(Command, &str, &str); 40] = [
     (
         Command::FocusLeft,
         "focus-left",
@@ -204,6 +211,26 @@ const NAMED: [(Command, &str, &str); 36] = [
         Command::ToggleFloat,
         "toggle-float",
         "float / tile the window",
+    ),
+    (
+        Command::FocusWorkspaceUp,
+        "focus-workspace-up",
+        "go to the workspace above",
+    ),
+    (
+        Command::FocusWorkspaceDown,
+        "focus-workspace-down",
+        "go to the workspace below (a new one after the last)",
+    ),
+    (
+        Command::MoveToWorkspaceUp,
+        "move-to-workspace-up",
+        "take the window to the workspace above",
+    ),
+    (
+        Command::MoveToWorkspaceDown,
+        "move-to-workspace-down",
+        "take the window to the workspace below",
     ),
     (
         Command::FocusFloating,
@@ -311,6 +338,8 @@ impl Command {
             | Command::FocusColumn(_)
             | Command::FocusPrevious
             | Command::FocusNextDisplay
+            | Command::FocusWorkspaceUp
+            | Command::FocusWorkspaceDown
             | Command::Center => Section::Navigate,
             Command::MoveLeft
             | Command::MoveRight
@@ -321,7 +350,9 @@ impl Command {
             | Command::BringPrevious
             | Command::ApplyLayout
             | Command::MoveToNextDisplay
-            | Command::MoveStripToNextDisplay => Section::Arrange,
+            | Command::MoveStripToNextDisplay
+            | Command::MoveToWorkspaceUp
+            | Command::MoveToWorkspaceDown => Section::Arrange,
             Command::GrowWidth
             | Command::ShrinkWidth
             | Command::GrowHeight
