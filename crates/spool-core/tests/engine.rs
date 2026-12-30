@@ -1018,8 +1018,42 @@ fn an_app_key_reaches_the_apps_floating_windows() {
     assert!(w.engine.has_windows_of("app4"));
     w.send(Event::FocusApp("app4".to_owned()));
     assert_eq!(w.os.focused, Some(9), "the newest");
-    w.send(Event::FocusApp("app4".to_owned()));
-    assert_eq!(w.os.focused, Some(8), "again: the other one");
+}
+
+#[test]
+fn a_floating_apps_key_hides_and_shows_it() {
+    let mut w = World::three_windows_with("[apps.app4]\nfloat = true\nkey = \"ctrl+alt+d\"");
+    let frame = Rect::new(100.0, 100.0, 300.0, 200.0);
+    for id in [8, 9] {
+        w.os.windows.insert(id, (4, frame));
+    }
+    w.send(Event::WindowsChanged(Scope::App(AppId(4))));
+    let key = || Event::FocusApp("app4".to_owned());
+
+    w.send(key());
+    assert_eq!(w.os.focused, Some(9), "shown and in front");
+    w.send(key());
+    assert!(
+        !w.os.on_screen(8) && !w.os.on_screen(9),
+        "pressed again: both hidden"
+    );
+    assert_eq!(w.os.focused, Some(1), "back to the strip");
+
+    w.send(key());
+    assert_eq!(Some(w.os.frame(8)), Some(frame), "back where they were");
+    assert_eq!(Some(w.os.frame(9)), Some(frame));
+    assert_eq!(w.os.focused, Some(9));
+
+    // Hidden, then reached another way (app switcher, Dock): it comes back.
+    w.send(key());
+    w.os.focused = Some(8);
+    w.send(Event::FocusChanged);
+    assert_eq!(Some(w.os.frame(8)), Some(frame));
+    assert!(!w.os.on_screen(9), "the other stays hidden");
+
+    // Quitting never leaves one in the corner.
+    w.engine.restore(&mut w.os);
+    assert_eq!(Some(w.os.frame(9)), Some(frame));
 }
 
 #[test]

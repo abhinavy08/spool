@@ -464,8 +464,14 @@ key = "ctrl+alt+d"
 - A key that's already a shortcut is refused with a message saying which one.
   To reuse it, free it first with `"ctrl+alt+t" = "none"` under `[bindings]`.
   Free `ctrl+alt` letters by default: `b d g p q s v x y z`.
-- An app with no tiled window but floating ones (`float = true`, or floated
-  with `t`): the key brings those forward, one per press.
+- **An app that floats** (`float = true`, or windows floated with `t`): the
+  key shows and hides it, like a drop-down. Press it and the app's floating
+  windows come to the front; press it again while one of them is in front
+  and they all tuck into a screen corner (1 px showing) and you're back in
+  the window you were using. The next press brings them back exactly where
+  they were. A hidden window you reach another way (app switcher, Dock, its
+  corner) comes back by itself, and pausing or quitting Spool puts every
+  hidden window back on screen. Good for Finder held ready for drag and drop.
 - App keys appear in the shortcut list (`ctrl+alt+/`) as "jump to Ghostty".
 
 Per-app rules use the same identifiers:

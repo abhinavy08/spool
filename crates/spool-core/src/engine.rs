@@ -427,6 +427,9 @@ pub struct Engine {
     /// Windows floated by hand (`toggle-float`) or by an app's `float` rule,
     /// oldest first, with their app: what `focus-floating` cycles through.
     floated: Vec<Floated>,
+    /// Floating windows hidden by their app key, with the frame each comes
+    /// back to; oldest first.
+    stowed: Vec<(WindowId, Rect)>,
     /// Windows the backend was told to keep on top.
     pinned: HashSet<WindowId>,
     /// Each display's workspaces other than the active one, which is in
@@ -475,6 +478,7 @@ impl Engine {
             floating: HashSet::new(),
             tile_anyway: HashSet::new(),
             floated: Vec::new(),
+            stowed: Vec::new(),
             pinned: HashSet::new(),
             display_names: HashMap::new(),
             hidden: HashMap::new(),
@@ -712,6 +716,13 @@ impl Engine {
             p.animation(Animation::Stopped);
         }
         let s = self.config.layout_settings();
+        let stowed = mem::take(&mut self.stowed)
+            .into_iter()
+            .map(|(window, frame)| WindowMove {
+                window,
+                frame,
+                resize: Resize::Keep,
+            });
         let moves: Vec<WindowMove> = self
             .displays
             .iter()
@@ -733,6 +744,7 @@ impl Engine {
                         resize: Resize::Apply,
                     })
             })
+            .chain(stowed)
             .collect();
         p.set_frames(&moves);
     }
@@ -1133,6 +1145,9 @@ impl Engine {
 
     /// The app's next tiled window, else its floating ones in turn.
     fn focus_app<P: Platform>(&mut self, p: &mut P, app: &str) {
+        if self.toggle_floating_app(p, app) {
+            return;
+        }
         let target = self.windows_from_focus().into_iter().find(|id| {
             self.windows
                 .get(id)
@@ -1151,6 +1166,80 @@ impl Engine {
             .collect();
         if let Some(id) = self.next_floating(p, &floating) {
             self.focus_request = Some(id);
+        }
+    }
+
+    /// For an app's floating windows the app key shows and hides them, like a
+    /// drop-down: pressed while one of them is in front, all of them go to
+    /// a corner (1 px showing) and focus returns to the strip; pressed again,
+    /// they come back where they were. False when it doesn't apply.
+    fn toggle_floating_app<P: Platform>(&mut self, p: &mut P, app: &str) -> bool {
+        let of_app = |floated: &[Floated], id: WindowId| {
+            floated
+                .iter()
+                .any(|f| f.id == id && f.app.eq_ignore_ascii_case(app))
+        };
+        let (back, still): (Vec<_>, Vec<_>) = mem::take(&mut self.stowed)
+            .into_iter()
+            .partition(|&(id, _)| of_app(&self.floated, id));
+        self.stowed = still;
+        if let Some(&(front, _)) = back.last() {
+            let moves: Vec<WindowMove> = back
+                .iter()
+                .map(|&(window, frame)| WindowMove {
+                    window,
+                    frame,
+                    resize: Resize::Keep,
+                })
+                .collect();
+            p.set_frames(&moves);
+            self.focus_request = Some(front);
+            return true;
+        }
+        let in_front = p
+            .focused_window()
+            .is_some_and(|f| of_app(&self.floated, f.window));
+        if !in_front {
+            return false;
+        }
+        let ids: Vec<WindowId> = self
+            .floated
+            .iter()
+            .filter(|f| f.app.eq_ignore_ascii_case(app))
+            .map(|f| f.id)
+            .collect();
+        let mut moves = Vec::new();
+        for id in ids {
+            let Some(frame) = p.frame(id) else { continue };
+            let Some(display) = self.display(self.display_for(&frame)).copied() else {
+                continue;
+            };
+            let spot = parking_spot(&self.displays, &display, frame);
+            self.stowed.push((id, frame));
+            moves.push(WindowMove {
+                window: id,
+                frame: spot,
+                resize: Resize::Keep,
+            });
+        }
+        p.set_frames(&moves);
+        self.focus_request = self
+            .current_display()
+            .and_then(|d| self.strips.get(&d))
+            .and_then(Strip::focused_window);
+        true
+    }
+
+    /// A hidden floating window that gets focus some other way (app
+    /// switcher, Dock, its 1 px corner) comes back where it was.
+    fn unstow<P: Platform>(&mut self, p: &mut P, id: WindowId) {
+        if let Some(i) = self.stowed.iter().position(|&(w, _)| w == id) {
+            let (window, frame) = self.stowed.remove(i);
+            p.set_frames(&[WindowMove {
+                window,
+                frame,
+                resize: Resize::Keep,
+            }]);
         }
     }
 
@@ -1704,6 +1793,7 @@ impl Engine {
             hidden.remove(id);
         }
         self.floated.retain(|f| f.id != id);
+        self.stowed.retain(|&(w, _)| w != id);
         self.pinned.remove(&id);
         self.windows.remove(&id);
         self.verify.remove(&id);
@@ -1731,6 +1821,7 @@ impl Engine {
         };
         let id = focused.window;
         self.os_focus = Some(id);
+        self.unstow(p, id);
         if !self.windows.contains_key(&id) && !self.floating.contains(&id) {
             self.reconcile(p, Scope::App(focused.app));
         }
