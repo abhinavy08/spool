@@ -807,6 +807,7 @@ impl Engine {
             | Command::ShowShortcuts
             | Command::ToggleOverview
             | Command::OpenConfig
+            | Command::OpenLog
             | Command::ReloadConfig
             | Command::Quit => {}
         }

@@ -128,6 +128,8 @@ pub enum Command {
     ToggleOverview,
     /// Handled by the app: open the config file in a text editor.
     OpenConfig,
+    /// Open Spool's log file.
+    OpenLog,
     /// Handled by the app: re-read the config file.
     ReloadConfig,
     /// Handled by the app: restore all windows and exit.
@@ -135,7 +137,7 @@ pub enum Command {
 }
 
 /// Commands with a fixed name, in the order help texts list them.
-const NAMED: [(Command, &str, &str); 40] = [
+const NAMED: [(Command, &str, &str); 41] = [
     (
         Command::FocusLeft,
         "focus-left",
@@ -270,6 +272,7 @@ const NAMED: [(Command, &str, &str); 40] = [
         "show these shortcuts",
     ),
     (Command::OpenConfig, "open-config", "open the config file"),
+    (Command::OpenLog, "open-log", "open the log file"),
     (
         Command::ReloadConfig,
         "reload-config",
@@ -319,6 +322,7 @@ impl Command {
             Command::ShowShortcuts
                 | Command::ToggleOverview
                 | Command::OpenConfig
+                | Command::OpenLog
                 | Command::ReloadConfig
                 | Command::Quit
         )
@@ -366,6 +370,7 @@ impl Command {
             | Command::ShowShortcuts
             | Command::ToggleOverview
             | Command::OpenConfig
+            | Command::OpenLog
             | Command::ReloadConfig
             | Command::Quit => Section::Spool,
         }

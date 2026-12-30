@@ -13,7 +13,7 @@ use crate::app::FirstRun;
 pub struct LoadError;
 
 #[derive(Debug, thiserror::Error)]
-#[error("could not open the config file in an editor")]
+#[error("could not open the file")]
 pub struct OpenError;
 
 fn var(name: &str) -> Option<PathBuf> {
@@ -100,10 +100,29 @@ pub fn open_in_editor(path: &Path) -> Result<(), Report<OpenError>> {
         }
         std::fs::write(path, DEFAULT_CONFIG).change_context(OpenError)?;
     }
+    open_with(path, Viewer::TextEditor)
+}
+
+/// Spool's log file, in its state folder.
+pub fn log_path() -> Option<PathBuf> {
+    state_dir().map(|dir| dir.join("spool.log"))
+}
+
+/// Which app [`open_with`] picks on macOS.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Viewer {
+    /// The default text editor, whatever owns `.toml`.
+    TextEditor,
+    /// Whatever opens the file type (Console for `.log`).
+    Default,
+}
+
+pub fn open_with(path: &Path, viewer: Viewer) -> Result<(), Report<OpenError>> {
     let mut command = if cfg!(target_os = "macos") {
-        // -t: the default *text* editor, whatever owns `.toml`.
         let mut c = std::process::Command::new("open");
-        c.arg("-t");
+        if viewer == Viewer::TextEditor {
+            c.arg("-t");
+        }
         c
     } else if cfg!(windows) {
         std::process::Command::new("notepad.exe")

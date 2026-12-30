@@ -86,6 +86,7 @@ impl Tray {
                 MenuEntry::Separator,
                 item("Open config file", Command::OpenConfig),
                 item("Reload config", Command::ReloadConfig),
+                item("Open log", Command::OpenLog),
                 MenuEntry::Separator,
                 item("Restore windows and quit", Command::Quit),
             ])

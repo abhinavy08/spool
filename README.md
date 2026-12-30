@@ -217,6 +217,14 @@ back. A notice says which floor you're on.
 Workspaces are Spool's own, inside one macOS Space or Windows virtual desktop,
 so switching is instant and needs no system settings.
 
+### Logs
+
+While it runs, Spool writes what it does (windows it tiles, config reloads,
+problems) to `spool.log` in its state folder. **Open log** in the menu bar /
+tray menu opens it (Console on macOS). Once the file passes 1 MB it's set
+aside as `spool.old.log` at the next start, so it never grows without bound.
+For more detail, start Spool from a terminal with `RUST_LOG=spool=debug`.
+
 ### Restarting Spool
 
 Spool saves the arrangement (each display's workspaces, columns, widths and

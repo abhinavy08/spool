@@ -132,6 +132,8 @@ pub struct Setup {
     pub first_run: FirstRun,
     /// Where the arrangement is saved between runs; `None` saves nothing.
     pub session_path: Option<PathBuf>,
+    /// The log file, for the menu's "Open log".
+    pub log_path: Option<PathBuf>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -170,6 +172,7 @@ pub struct App<B: Backend> {
     engine: Engine,
     backend: B,
     config_path: Option<PathBuf>,
+    log_path: Option<PathBuf>,
     problems: Problems,
     /// Problems not yet flashed on screen.
     unannounced: bool,
@@ -241,6 +244,7 @@ impl<B: Backend> App<B> {
             engine,
             backend,
             config_path: setup.config_path,
+            log_path: setup.log_path,
             problems: Problems {
                 config: setup.config_problem,
                 ..Problems::default()
@@ -386,6 +390,7 @@ impl<B: Backend> App<B> {
                     };
                 }
                 Command::OpenConfig => self.open_config(),
+                Command::OpenLog => self.open_log(),
                 Command::TogglePause => {
                     self.engine
                         .handle(&mut self.backend, Event::Command(command), now);
@@ -607,6 +612,15 @@ impl<B: Backend> App<B> {
             return;
         };
         if let Err(report) = config_file::open_in_editor(&path) {
+            tracing::error!("{report:?}");
+        }
+    }
+
+    fn open_log(&self) {
+        let Some(path) = &self.log_path else {
+            return;
+        };
+        if let Err(report) = config_file::open_with(path, config_file::Viewer::Default) {
             tracing::error!("{report:?}");
         }
     }
@@ -906,6 +920,7 @@ mod tests {
             config_problem: None,
             first_run: FirstRun::No,
             session_path: None,
+            log_path: None,
         };
         let mut app = App::new(screen, setup);
         let flow = app.guarded(|_| panic!("a bug"));
@@ -931,6 +946,7 @@ mod tests {
             config_problem: None,
             first_run: FirstRun::No,
             session_path: None,
+            log_path: None,
         };
         let mut app = App::new(screen, setup);
         let now = Instant::now();
@@ -962,6 +978,7 @@ mod tests {
             config_problem: None,
             first_run: FirstRun::No,
             session_path: None,
+            log_path: None,
         };
         let mut app = App::new(screen, setup);
         let now = Instant::now();

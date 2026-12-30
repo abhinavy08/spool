@@ -51,19 +51,17 @@ usage:
   spool icon <dir>      write the app icon as PNG files and a Windows .ico
 
 config: ~/.config/spool/config.toml (Windows: %APPDATA%\\spool\\config.toml)
-logs:   RUST_LOG=spool=debug spool
+logs:   the menu's Open log item; RUST_LOG=spool=debug for more detail
 ";
 
 fn main() -> ExitCode {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("spool=info")),
-        )
-        .with_writer(std::io::stderr)
-        .init();
-
     let mut args = std::env::args().skip(1);
     let command = args.next();
+    let log = matches!(command.as_deref(), None | Some("run"))
+        .then(config_file::log_path)
+        .flatten();
+    init_logging(log.as_deref());
+
     let result = match command.as_deref() {
         None | Some("run") => run(),
         Some("list") => platform::list()
@@ -93,6 +91,36 @@ fn main() -> ExitCode {
     }
 }
 
+/// Logs go to stderr, and while Spool runs also to its log file (no colours
+/// there). A file over 1 MB is set aside as `spool.old.log` first, so the log
+/// never grows without bound.
+fn init_logging(file: Option<&std::path::Path>) {
+    use tracing_subscriber::layer::SubscriberExt as _;
+    use tracing_subscriber::util::SubscriberInitExt as _;
+
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("spool=info"));
+    let file = file.and_then(|path| {
+        if std::fs::metadata(path).is_ok_and(|m| m.len() > 1_000_000) {
+            _ = std::fs::rename(path, path.with_extension("old.log"));
+        }
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .ok()
+    });
+    let to_file = file.map(|f| {
+        tracing_subscriber::fmt::layer()
+            .with_ansi(false)
+            .with_writer(std::sync::Mutex::new(f))
+    });
+    tracing_subscriber::registry()
+        .with(filter)
+        .with(tracing_subscriber::fmt::layer().with_writer(std::io::stderr))
+        .with(to_file)
+        .init();
+}
+
 fn run() -> Result<(), Report<CliError>> {
     let _instance = Instance::acquire().change_context(CliError::Start)?;
     let path = config_file::default_path();
@@ -110,6 +138,7 @@ fn run() -> Result<(), Report<CliError>> {
         config_path: path,
         config_problem,
         first_run: config_file::first_run(),
+        log_path: config_file::log_path(),
         session_path: config_file::state_dir().map(|dir| dir.join("session.toml")),
     })
     .change_context(CliError::Start)
