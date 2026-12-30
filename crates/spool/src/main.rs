@@ -7,6 +7,7 @@ mod icon;
 mod instance;
 mod minimap;
 mod platform;
+mod switcher;
 mod ui;
 
 use std::io::Write;

@@ -13,7 +13,8 @@ use spool_core::{
 };
 
 use crate::config_file;
-use crate::minimap::{MapMode, Minimap, Rgb};
+use crate::minimap::{self, MapMode, Minimap, Rgb};
+use crate::switcher::{Entry, Outcome, Switcher};
 use crate::ui::{self, Anchor, FOCUS_BORDER_WIDTH, FocusBorder, Overlay, Tray};
 
 /// How long the map stays up after moving around.
@@ -39,13 +40,6 @@ const ESCAPE: KeyCombo = KeyCombo {
 enum AppKey {
     Jump,
     Bring,
-}
-
-/// Whether Spool holds Esc right now.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum EscapeKey {
-    Held,
-    Free,
 }
 
 /// Input a backend collects from the OS.
@@ -142,6 +136,7 @@ pub struct Setup {
 enum Showing {
     Shortcuts,
     Notice,
+    Switcher,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -187,7 +182,10 @@ pub struct App<B: Backend> {
     map: Option<(MapMode, Instant)>,
     drawn_map: Option<Minimap>,
     drawn_border: Option<FocusBorder>,
-    escape: EscapeKey,
+    /// Keys held beyond the bindings while a panel needs them: Esc to close
+    /// one, or the typing keys while the switcher is open.
+    held: Vec<KeyCombo>,
+    switcher: Option<Switcher>,
     tray: Option<Tray>,
     first_run: FirstRun,
     health: Health,
@@ -207,6 +205,10 @@ struct SessionFile {
 /// How long after the config file is touched it's read, so an editor's
 /// several writes of one save cost one reload.
 const RELOAD_AFTER: std::time::Duration = std::time::Duration::from_millis(150);
+
+/// The switcher closes after this long without a key, so it can't hold the
+/// typing keys if it's forgotten.
+const SWITCHER_IDLE: Duration = Duration::from_secs(30);
 
 const SAVE_AFTER: std::time::Duration = std::time::Duration::from_secs(2);
 
@@ -269,7 +271,8 @@ impl<B: Backend> App<B> {
             map: None,
             drawn_map: None,
             drawn_border: None,
-            escape: EscapeKey::Free,
+            held: Vec::new(),
+            switcher: None,
             tray: None,
             first_run: setup.first_run,
             health: Health::Fine,
@@ -373,6 +376,10 @@ impl<B: Backend> App<B> {
                     self.engine.handle(&mut self.backend, event, now);
                     continue;
                 }
+                Input::Hotkey(combo) if self.switcher.is_some() && combo.modifiers.is_empty() => {
+                    self.switcher_key(combo.key, now);
+                    continue;
+                }
                 Input::Hotkey(combo) => match self.engine.config().bindings.get(&combo) {
                     Some(command) => *command,
                     None => {
@@ -404,6 +411,7 @@ impl<B: Backend> App<B> {
                 Command::Quit => return Flow::Quit,
                 Command::ReloadConfig => self.reload_config(),
                 Command::ShowShortcuts => self.toggle_shortcuts(now),
+                Command::Switcher => self.toggle_switcher(now),
                 Command::ToggleOverview => {
                     self.map = match self.map {
                         Some((MapMode::Pinned, _)) => None,
@@ -467,6 +475,10 @@ impl<B: Backend> App<B> {
             self.overlay = None;
             self.backend.hide_overlay();
         }
+        // Anything that replaced or timed out the switcher's panel closed it.
+        if !matches!(self.overlay, Some((Showing::Switcher, _))) {
+            self.switcher = None;
+        }
         let status = self.engine.status();
         if self.unannounced {
             self.unannounced = false;
@@ -483,7 +495,7 @@ impl<B: Backend> App<B> {
         }
         let busy = matches!(
             self.overlay,
-            Some((Showing::Shortcuts | Showing::Notice, _))
+            Some((Showing::Shortcuts | Showing::Notice | Showing::Switcher, _))
         );
         let pinned = matches!(self.map, Some((MapMode::Pinned, _)));
         let glance = moved && !busy && !pinned && self.engine.config().show_position;
@@ -492,7 +504,7 @@ impl<B: Backend> App<B> {
         }
         self.draw_map(now);
         self.draw_focus_border();
-        self.sync_escape();
+        self.sync_held_keys();
         let tray = Tray::new(&status, &self.problems.all());
         if self.tray.as_ref() != Some(&tray) {
             self.backend.set_tray(&tray);
@@ -531,30 +543,96 @@ impl<B: Backend> App<B> {
         }
     }
 
-    /// Holds Esc exactly while there is something for it to close. Notices and
-    /// the glance after moving don't count: they vanish on their own, and taking
-    /// Esc for that moment would eat a keypress meant for the app.
-    fn sync_escape(&mut self) {
+    /// Holds Esc exactly while there is something for it to close, and the
+    /// typing keys exactly while the switcher is open. Notices and the glance
+    /// after moving don't count: they vanish on their own, and taking Esc for
+    /// that moment would eat a keypress meant for the app.
+    fn sync_held_keys(&mut self) {
         let closable = matches!(self.overlay, Some((Showing::Shortcuts, _)))
             || matches!(self.map, Some((MapMode::Pinned, _)));
-        let config = self.engine.config();
-        let taken = config.bindings.contains_key(&ESCAPE) || config.app_keys.contains_key(&ESCAPE);
-        let wanted = if closable && !taken {
-            EscapeKey::Held
+        let mut wanted: Vec<KeyCombo> = if self.switcher.is_some() {
+            Switcher::keys()
+                .map(|key| KeyCombo {
+                    key,
+                    modifiers: Modifiers::empty(),
+                })
+                .collect()
+        } else if closable {
+            vec![ESCAPE]
         } else {
-            EscapeKey::Free
+            Vec::new()
         };
-        if wanted == self.escape {
+        let config = self.engine.config();
+        wanted.retain(|c| {
+            !config.bindings.contains_key(c)
+                && !config.app_keys.contains_key(c)
+                && !config.app_bring_keys.contains_key(c)
+        });
+        if wanted == self.held {
             return;
         }
-        let mut combos = self.engine.config().hotkeys();
-        if wanted == EscapeKey::Held {
-            combos.push(ESCAPE);
-        }
+        let mut combos = config.hotkeys();
+        combos.extend(&wanted);
         // Other refusals were reported when the bindings were applied; a
-        // refused Esc only means another app holds it, so the panels time out.
+        // refused key here only means another app holds it, and the panels
+        // time out on their own.
         _ = self.backend.bind_keys(&combos);
-        self.escape = wanted;
+        self.held = wanted;
+    }
+
+    fn toggle_switcher(&mut self, now: Instant) {
+        if self.switcher.take().is_some() {
+            self.overlay = None;
+            self.backend.hide_overlay();
+            return;
+        }
+        let backend = &mut self.backend;
+        let entries = self
+            .engine
+            .windows()
+            .into_iter()
+            .map(|w| {
+                let app = if w.app_label.is_empty() {
+                    minimap::label(&w.app_name)
+                } else {
+                    w.app_label
+                };
+                let title = backend
+                    .window_title(w.id)
+                    .map(|t| minimap::tidy_title(&t, &app))
+                    .unwrap_or_default();
+                Entry {
+                    window: w.id,
+                    app,
+                    title,
+                    place: w.place,
+                }
+            })
+            .collect();
+        self.switcher = Some(Switcher::new(entries));
+        self.draw_switcher(now);
+    }
+
+    fn draw_switcher(&mut self, now: Instant) {
+        if let Some(text) = self.switcher.as_ref().map(Switcher::text) {
+            self.show(Showing::Switcher, text, Anchor::Center, now + SWITCHER_IDLE);
+        }
+    }
+
+    fn switcher_key(&mut self, key: Key, now: Instant) {
+        let Some(switcher) = &mut self.switcher else {
+            return;
+        };
+        match switcher.key(key) {
+            Outcome::Changed => self.draw_switcher(now),
+            Outcome::Go(window) => {
+                self.toggle_switcher(now);
+                self.engine
+                    .handle(&mut self.backend, Event::FocusWindow(window), now);
+            }
+            Outcome::Close => self.toggle_switcher(now),
+            Outcome::Ignored => {}
+        }
     }
 
     /// Brings the drawn overview in line with the strip, or takes it down.
@@ -691,8 +769,8 @@ impl<B: Backend> App<B> {
         let config = self.engine.config();
         let combos = config.hotkeys();
         let scroll = config.scroll_modifiers;
-        // Rebinding drops a held Esc; `sync_escape` takes it again if needed.
-        self.escape = EscapeKey::Free;
+        // Rebinding drops held keys; `sync_held_keys` takes them again if needed.
+        self.held = Vec::new();
         let mut refused: Vec<String> = self
             .backend
             .bind_keys(&combos)
@@ -1004,6 +1082,53 @@ mod tests {
         assert!(!holds_escape(&mut app), "and gave Esc back");
         // The other shortcuts survive the rebinding.
         assert!(app.backend_mut().keys.len() > 20);
+    }
+
+    #[test]
+    fn the_switcher_holds_the_typing_keys_only_while_open() {
+        let screen = Screen {
+            frames: Vec::new(),
+            keys: Vec::new(),
+            opened: Vec::new(),
+        };
+        let setup = Setup {
+            config: Config::default(),
+            config_path: None,
+            config_problem: None,
+            first_run: FirstRun::No,
+            session_path: None,
+            log_path: None,
+        };
+        let mut app = App::new(screen, setup);
+        let now = Instant::now();
+        app.start(now);
+        let plain_s = KeyCombo {
+            key: Key::S,
+            modifiers: Modifiers::empty(),
+        };
+        let holds = |app: &mut App<Screen>, combo| app.backend_mut().keys.contains(&combo);
+        assert!(!holds(&mut app, plain_s), "typing goes to the apps");
+
+        app.handle(vec![Input::Command(Command::Switcher)], now);
+        assert!(holds(&mut app, plain_s) && holds(&mut app, ESCAPE));
+        app.handle(vec![Input::Hotkey(plain_s)], now);
+        assert!(
+            app.switcher
+                .as_ref()
+                .is_some_and(|s| s.text().contains("Go to  s"))
+        );
+
+        app.handle(vec![Input::Hotkey(ESCAPE)], now);
+        assert!(app.switcher.is_none() && app.overlay.is_none());
+        assert!(
+            !holds(&mut app, plain_s) && !holds(&mut app, ESCAPE),
+            "all given back"
+        );
+
+        // Forgotten open, it closes by itself and lets go too.
+        app.handle(vec![Input::Command(Command::Switcher)], now);
+        app.handle(Vec::new(), now + SWITCHER_IDLE);
+        assert!(app.switcher.is_none() && !holds(&mut app, plain_s));
     }
 
     #[test]

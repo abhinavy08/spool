@@ -290,7 +290,7 @@ impl Minimap {
 
 /// A title without the app's name, which the label already shows:
 /// "Inbox - Google Chrome" → "Inbox". Empty when nothing else is left.
-fn tidy_title(title: &str, app: &str) -> String {
+pub fn tidy_title(title: &str, app: &str) -> String {
     let title = title.trim();
     let app = app.to_lowercase();
     let names_app = |part: &str| {
@@ -311,7 +311,7 @@ fn tidy_title(title: &str, app: &str) -> String {
 }
 
 /// The app's name as people say it: `chrome.exe` → `chrome`.
-fn label(app_name: &str) -> String {
+pub fn label(app_name: &str) -> String {
     let len = app_name.len();
     let name = match app_name.get(len.saturating_sub(4)..) {
         Some(ext) if ext.eq_ignore_ascii_case(".exe") => &app_name[..len - 4],

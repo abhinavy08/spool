@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use spool_core::{
     Animation, AppId, Command, Config, Display, DisplayId, Engine, Event, FocusedWindow, Pin,
     Platform, Point, Rect, Resize, Scope, Session, SessionColumn, SessionDisplay, SessionWindow,
-    SessionWorkspace, WindowId, WindowInfo, WindowKind, WindowMove,
+    SessionWorkspace, WindowId, WindowInfo, WindowKind, WindowMove, WindowPlace,
 };
 
 const SCREEN: Rect = Rect::new(0.0, 0.0, 1000.0, 800.0);
@@ -1167,4 +1167,44 @@ fn a_window_that_is_gone_is_replaced_by_one_of_its_app() {
         [3, 2, 1],
         "2 stands in for 99; 1 follows"
     );
+}
+
+#[test]
+fn the_switcher_list_starts_with_the_last_window_and_reaches_everything() {
+    let mut w = World::three_windows();
+    w.float(3);
+    for id in [1, 2] {
+        w.os.focused = Some(id);
+        w.send(Event::FocusChanged);
+    }
+    // 3 floats. Then a window on another workspace, and back to 2:
+    w.command(Command::FocusWorkspaceDown);
+    w.os.open(4, 0.0, 300.0);
+    w.os.focused = Some(4);
+    w.send(Event::WindowsChanged(Scope::App(AppId(4))));
+    w.command(Command::FocusWorkspaceUp);
+    w.os.focused = Some(2);
+    w.send(Event::FocusChanged);
+
+    let listed: Vec<(u64, WindowPlace)> = w
+        .engine
+        .windows()
+        .iter()
+        .map(|l| (l.id.0, l.place))
+        .collect();
+    // 4 was focused last before 2, on the other workspace: first, so a bare
+    // Enter goes back there.
+    assert_eq!(listed.first(), Some(&(4, WindowPlace::OtherWorkspace)));
+    for want in [(1, WindowPlace::Strip), (3, WindowPlace::Floating)] {
+        assert!(listed.contains(&want), "{want:?} in {listed:?}");
+    }
+    assert_eq!(listed.len(), 4, "each window once: {listed:?}");
+
+    // Picking the floating one focuses it; the one on the other workspace
+    // switches there.
+    w.send(Event::FocusWindow(WindowId(3)));
+    assert_eq!(w.os.focused, Some(3));
+    w.send(Event::FocusWindow(WindowId(4)));
+    assert_eq!(w.os.focused, Some(4));
+    assert_eq!(w.order(), [4]);
 }

@@ -126,6 +126,8 @@ pub enum Command {
     ShowShortcuts,
     /// Handled by the app: show or hide the map of the whole strip.
     ToggleOverview,
+    /// Handled by the app: find a window by typing its app or title.
+    Switcher,
     /// Handled by the app: open the config file in a text editor.
     OpenConfig,
     /// Open Spool's log file.
@@ -137,7 +139,7 @@ pub enum Command {
 }
 
 /// Commands with a fixed name, in the order help texts list them.
-const NAMED: [(Command, &str, &str); 41] = [
+const NAMED: [(Command, &str, &str); 42] = [
     (
         Command::FocusLeft,
         "focus-left",
@@ -267,6 +269,11 @@ const NAMED: [(Command, &str, &str); 41] = [
         "show / hide the map of the strip",
     ),
     (
+        Command::Switcher,
+        "switcher",
+        "find a window by typing its app or title",
+    ),
+    (
         Command::ShowShortcuts,
         "show-shortcuts",
         "show these shortcuts",
@@ -321,6 +328,7 @@ impl Command {
             self,
             Command::ShowShortcuts
                 | Command::ToggleOverview
+                | Command::Switcher
                 | Command::OpenConfig
                 | Command::OpenLog
                 | Command::ReloadConfig
@@ -341,6 +349,7 @@ impl Command {
             | Command::FocusLast
             | Command::FocusColumn(_)
             | Command::FocusPrevious
+            | Command::Switcher
             | Command::FocusNextDisplay
             | Command::FocusWorkspaceUp
             | Command::FocusWorkspaceDown

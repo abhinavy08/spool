@@ -256,6 +256,7 @@ pin-floats = false
 "ctrl+alt+shift+pagedown" = "move-to-workspace-down"
 "ctrl+alt+shift+p" = "toggle-pause"
 "ctrl+alt+o" = "toggle-overview"
+"ctrl+alt+space" = "switcher"
 "ctrl+alt+/" = "show-shortcuts"
 "ctrl+alt+shift+," = "reload-config"
 "ctrl+alt+shift+q" = "quit"

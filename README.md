@@ -151,6 +151,7 @@ The shortcut list (`ctrl+alt+/`) groups them the same way.
 | `m` | go to the next display (cycles between monitors) |
 | `u` / `i` (or `pageup` / `pagedown`) | go to the workspace above / below |
 | `c` | centre the focused column |
+| `space` | quick switcher: type to find any window, Enter to go there |
 
 **Rearrange**
 
@@ -203,6 +204,24 @@ The shortcut list (`ctrl+alt+/`) groups them the same way.
 - Resize a window by hand and its column keeps the new width.
 - Drag a tiled window and it snaps back when you let go. Float it with `t` to
   move it freely.
+
+### Quick switcher
+
+`ctrl+alt+space` opens a list of every window: on the strip, on other
+workspaces, and floating. Type part of an app's name or a window's title
+(a browser's tab, a terminal's folder): "sla" finds Slack, "pricing" finds
+the Brave tab about pricing, and letters in order work too ("ghty" finds
+Ghostty). Several words must all match. `↑` / `↓` choose, Enter goes there
+(switching workspace if needed), Esc closes.
+
+With nothing typed, the first entry is the window you were in before, so
+`ctrl+alt+space` then Enter flips between your last two windows.
+
+While it's open, Spool takes the plain typing keys so your app doesn't get
+them; it gives them back as soon as it closes, or after 30 seconds without a
+key. On macOS with more than one keyboard input source, `ctrl+option+space`
+may already switch input sources; Spool says so if it can't claim the key.
+Rebind it with `"<keys>" = "switcher"` under `[bindings]`.
 
 ### Workspaces
 
@@ -495,7 +514,7 @@ ignored-apps = ["com.apple.calculator"]
   `move-down`, `consume-into-left`, `expel`, `grow-width`, `shrink-width`,
   `grow-height`, `shrink-height`, `cycle-width`,
   `cycle-width-back`, `toggle-full-width`, `center`, `toggle-float`, `focus-floating`, `focus-workspace-up`, `focus-workspace-down`, `move-to-workspace-up`, `move-to-workspace-down`, `close-window`, `bring-previous`, `apply-layout`,
-  `focus-next-display`, `move-to-next-display`, `move-strip-to-next-display`, `retile`, `toggle-pause`, `toggle-overview`, `show-shortcuts`,
+  `focus-next-display`, `move-to-next-display`, `move-strip-to-next-display`, `retile`, `toggle-pause`, `toggle-overview`, `switcher`, `show-shortcuts`, `open-log`,
   `open-config`, `reload-config`, `quit`.
 - A wrong key or action name gives a clear error, and `spool check-config`
   catches it before you run.

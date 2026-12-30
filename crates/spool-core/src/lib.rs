@@ -36,8 +36,9 @@ mod strip;
 pub use command::{ColumnNumber, Command, Section};
 pub use config::{AppRule, Config, ConfigError, DEFAULT_CONFIG, DisplayRule, LayoutColumn};
 pub use engine::{
-    Animation, Engine, Event, FocusedWindow, Overview, OverviewColumn, OverviewWindow, Pin,
-    Platform, Resize, Scope, Status, WindowInfo, WindowKind, WindowMove,
+    Animation, Engine, Event, FocusedWindow, ListedWindow, Overview, OverviewColumn,
+    OverviewWindow, Pin, Platform, Resize, Scope, Status, WindowInfo, WindowKind, WindowMove,
+    WindowPlace,
 };
 pub use geometry::{AppId, Display, DisplayId, Point, Rect, Size, WindowId};
 pub use keys::{Key, KeyCombo, Modifiers};
